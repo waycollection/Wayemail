@@ -1,0 +1,16 @@
+[package]
+name = "wayemail-sync"
+description = "Keeps the mail on this computer the same as Gmail's"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wayemail-auth.workspace = true
+wayemail-imap.workspace = true
+wayemail-store.workspace = true
+mail-parser = "1"
+
+[dev-dependencies]
+tempfile = "3"

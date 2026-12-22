@@ -1,0 +1,57 @@
+//! Keeps the mail on this computer the same as Gmail's: one thread for each account.
+
+mod pass;
+mod text;
+mod worker;
+
+pub use pass::{bodies, pass};
+pub use text::{Readable, readable, snippet};
+pub use worker::{Command, Worker, start};
+
+use wayemail_imap::ImapError;
+
+/// What the window is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Something in the store is different.
+    Changed,
+    /// The first sync: how many messages of how many are here.
+    Progress { done: u32, total: u32 },
+    Offline,
+    Online,
+    /// Google no longer takes the sign-in. Syncing has stopped.
+    SignInAgain,
+    /// Google wouldn't do something, and it was undone here.
+    ActionRefused { msgid: u64, why: String },
+    /// Something the user has to see to.
+    Problem(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncError {
+    Offline,
+    SignInAgain,
+    Problem(String),
+    /// Asked to stop.
+    Stopped,
+}
+
+impl From<ImapError> for SyncError {
+    fn from(error: ImapError) -> Self {
+        match error {
+            ImapError::Disconnected => Self::Offline,
+            ImapError::SignInRefused => Self::SignInAgain,
+            ImapError::Refused(why) => Self::Problem(why),
+            ImapError::Protocol(_) => Self::Problem(error.to_string()),
+        }
+    }
+}
+
+impl From<wayemail_store::Error> for SyncError {
+    fn from(error: wayemail_store::Error) -> Self {
+        Self::Problem(format!("The mail on this computer can't be changed: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests;

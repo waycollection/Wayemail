@@ -12,6 +12,7 @@ publish = false
 wayemail-auth = { path = "crates/auth" }
 wayemail-store = { path = "crates/store" }
 wayemail-imap = { path = "crates/imap" }
+wayemail-sync = { path = "crates/sync" }
 
 # Built for speed: what's shipped.
 [profile.release]

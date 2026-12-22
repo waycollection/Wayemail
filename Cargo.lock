@@ -1736,6 +1736,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wayemail-sync"
+version = "0.0.0"
+dependencies = [
+ "mail-parser",
+ "tempfile",
+ "wayemail-auth",
+ "wayemail-imap",
+ "wayemail-store",
+]
+
+[[package]]
 name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
