@@ -186,7 +186,8 @@ fn read_rules(text: &str, media: Option<&Vec<Vec<Condition>>>, rules: &mut Vec<R
 }
 
 fn conditions(query: &str) -> Vec<Vec<Condition>> {
-    split(&query.to_ascii_lowercase(), |letter| letter == ',').into_iter().map(all_of).collect()
+    // `screen and(max-width:600px)` is written as well.
+    split(&query.to_ascii_lowercase().replace('(', " (").replace(')', ") "), |letter| letter == ',').into_iter().map(all_of).collect()
 }
 
 fn all_of(query: &str) -> Vec<Condition> {
@@ -339,6 +340,10 @@ mod tests {
         );
         assert_eq!(read[0].selectors.len(), 2);
         assert_eq!(read[1].media, Some(vec![vec![Condition::MaxWidth(600.)]]));
+        assert_eq!(
+            rules("@media screen and(min-width:1px)and (max-width : 9px){a{b:c}}")[0].media,
+            Some(vec![vec![Condition::MinWidth(1.), Condition::MaxWidth(9.)]])
+        );
         assert_eq!(read[2].media, Some(vec![vec![Condition::Dark(true)], vec![Condition::Never]]));
         // A brace too many costs one rule at most.
         assert!(read.len() >= 3);

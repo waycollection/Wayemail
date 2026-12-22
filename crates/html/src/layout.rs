@@ -79,7 +79,9 @@ impl Layout<'_> {
                     row = if child.style.float == Float::None { other } else { row + other };
                     most = most.max(row);
                 }
-                (least, most)
+                let columns = style.columns as f32;
+                let gaps = style.gap * (columns - 1.);
+                (least * columns + gaps, most * columns + gaps)
             }
             Content::Lines(lines) => self.lines_widths(lines),
             Content::Flex(children) => children.iter().map(with_margins).fold((0., 0.), |(least, most), (one, other)| {
@@ -165,7 +167,7 @@ impl Layout<'_> {
         let known = |length: Option<Length>| length.filter(|length| !endless || length.share == 0.);
         let mut width = known(style.width).map(|length| length.of(whole).max(0.));
         let mut height = style.height.filter(|length| length.share == 0.).map(|length| length.pixels.max(0.));
-        let ratio = natural.map(|(width, height)| height / width);
+        let ratio = natural.map(|(width, height)| height / width).or(style.aspect);
         (width, height) = match (width, height, ratio, natural) {
             (None, None, _, Some((width, height))) => (Some(width), Some(height)),
             (Some(width), None, Some(ratio), _) => (Some(width), Some(width * ratio)),
@@ -306,10 +308,17 @@ impl Layout<'_> {
             return self.draw_picture(boxed, address, alt, x, y, width);
         }
         let sides = style.padded(width);
+        // Hidden by having no size: what's in it isn't even laid out.
+        let none = |length: Option<Length>| length.is_some_and(|length| length.share == 0. && length.pixels < 1.);
+        if style.clips && (none(style.height) || none(style.max_height) || none(style.width) || none(style.max_width)) {
+            return Laid::default();
+        }
+        let first = self.items.len();
         let begun = self.begin(style, x, y, width);
         let (left, top, inner) = (x + sides[3], y + sides[0], (width - sides[1] - sides[3]).max(0.));
         let given = style.outer(style.height.filter(|height| height.share == 0.), 0., sides[0] + sides[2]);
         let laid = match &boxed.content {
+            Content::Blocks(children) if style.columns > 1 => self.in_columns(children, style, left, top, inner),
             Content::Blocks(children) => self.blocks(children, style, left, top, inner, through && Self::lets_through(boxed, 0), through && Self::lets_through(boxed, 2)),
             Content::Lines(lines) => self.lines(lines, style, left, top, inner),
             Content::Flex(children) => self.flex(children, style, left, top, inner),
@@ -324,6 +333,18 @@ impl Layout<'_> {
         if let Some(given) = given {
             // What doesn't fit is shown all the same, and nothing goes under it.
             height = if table { height.max(given) } else { given.max(height) };
+        }
+        if style.clips {
+            let fixed = style.height.or(style.max_height).filter(|length| length.share == 0.);
+            if let Some(most) = style.outer(fixed, 0., sides[0] + sides[2]).filter(|most| *most < height) {
+                height = most;
+                // Whole things only: none is cut in the middle.
+                let mut at = 0;
+                self.items.retain(|item| {
+                    at += 1;
+                    at <= first + 1 || item.y < y + most - 1.
+                });
+            }
         }
         let least = style.outer(style.min_height.filter(|length| length.share == 0.), 0., sides[0] + sides[2]);
         height = height.max(least.unwrap_or(0.));
@@ -415,6 +436,36 @@ impl Layout<'_> {
         at = at.max(if left + right > 0. { bottom } else { at });
         laid.height = (at - y).max(0.);
         laid
+    }
+
+    /// Blocks in columns, about as tall as one another. None is split between two.
+    fn in_columns(&mut self, children: &[Boxed], style: &Style, x: f32, y: f32, width: f32) -> Laid {
+        let count = style.columns;
+        let wide = ((width - style.gap * (count - 1) as f32) / count as f32).max(1.);
+        let from = self.items.len();
+        let mut heights = Vec::with_capacity(children.len());
+        let mut ends = Vec::with_capacity(children.len());
+        for child in children {
+            heights.push(self.blocks(std::slice::from_ref(child), style, x, y, wide, false, false).height);
+            ends.push(self.items.len());
+        }
+        let even = heights.iter().sum::<f32>() / count as f32;
+        let (mut column, mut at, mut tallest) = (0, 0., 0_f32);
+        let mut start = from;
+        for (height, end) in heights.into_iter().zip(ends) {
+            // Into the next one, once this has its share.
+            if at > 0. && at + height / 2. > even && column + 1 < count {
+                (column, at) = (column + 1, 0.);
+            }
+            for item in &mut self.items[start..end] {
+                item.x += column as f32 * (wide + style.gap);
+                item.y += at;
+            }
+            at += height;
+            tallest = tallest.max(at);
+            start = end;
+        }
+        Laid { height: tallest, baseline: None }
     }
 
     /// Boxes side by side.
@@ -682,6 +733,9 @@ impl Layout<'_> {
         let begun = self.begin(&style, x, y, width);
         let inner = (width - sides[1] - sides[3]).max(0.);
         let laid = match &boxed.content {
+            Content::Blocks(children) if style.columns > 1 => {
+                self.in_columns(children, &style, x + sides[3], y + sides[0], inner)
+            }
             Content::Blocks(children) => self.blocks(children, &style, x + sides[3], y + sides[0], inner, false, false),
             Content::Lines(lines) => self.lines(lines, &style, x + sides[3], y + sides[0], inner),
             _ => Laid::default(),

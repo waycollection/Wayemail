@@ -23,6 +23,9 @@ use waykit::{
     px,
 };
 
+/// The room around a message that has none of its own.
+const ROOM: f32 = 16.;
+
 /// A message as it's shown: its text, and what its HTML came to.
 pub struct Body {
     pub readable: Readable,
@@ -90,8 +93,12 @@ impl Fonts {
     }
 
     fn font(&self, font: &Font) -> waykit::Font {
+        let mut family = self.family(&font.families);
+        if family == fonts::TEXT && font.size >= 20. {
+            family = fonts::DISPLAY.into();
+        }
         waykit::Font {
-            family: self.family(&font.families),
+            family,
             weight: FontWeight(f32::from(font.weight)),
             style: if font.italic { FontStyle::Italic } else { FontStyle::Normal },
             ..fonts::ui()
@@ -242,7 +249,18 @@ impl Mail {
                 strike: false,
                 spacing: 0.,
             };
-            let page = message.lay_out(width, dark, &font, &measuring);
+            let mut page = message.lay_out(width, dark, &font, &measuring);
+            // Text right at the edge: it counts on whoever shows it for room around it.
+            let edge = page.items.iter().any(|item| matches!(item.shape, Shape::Text { .. }) && item.x < 6.);
+            if edge {
+                page = message.lay_out(width - 2. * ROOM, dark, &font, &measuring);
+                page.width += 2. * ROOM;
+                page.height += ROOM;
+                for item in &mut page.items {
+                    item.x += ROOM;
+                    item.y += ROOM / 2.;
+                }
+            }
             let plain = !dark && page.is_plain();
             self.laid.insert(msgid, Laid { key, page: Rc::new(page), plain });
         }

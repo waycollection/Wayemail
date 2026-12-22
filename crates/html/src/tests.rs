@@ -164,6 +164,8 @@ fn pictures_keep_their_shape() {
     assert_eq!(sizes("<img src=a width=400 style='width:100%;max-width:400px;height:auto;display:block'>", 100.), [(100., 50.)]);
     // One that isn't here has the room it asked for, and one that's only a dot isn't even wanted.
     assert_eq!(sizes("<img src=gone width=30 height=20><img src=a width=1 height=1>", 500.), [(30., 20.)]);
+    // Its attributes say how tall it'll be, before it's here.
+    assert_eq!(sizes("<img src=gone width=300 height=150 style='width:100px;height:auto'>", 500.), [(100., 50.)]);
     // In a table it doesn't push past the window.
     assert_eq!(sizes("<table width='100%' cellpadding=0 cellspacing=0><tr><td><img src=a style='max-width:100%'></table>", 80.), [(80., 40.)]);
 }
@@ -172,6 +174,22 @@ fn pictures_keep_their_shape() {
 fn dots_that_tell_of_reading_are_never_asked_for() {
     let message = Message::read("<img src=dot width=1 height=1><img src=hidden style='display:none'><img src=real width=50><div style='background:url(\"back.png\")'>a</div>");
     assert_eq!(message.pictures(500., &font(), &Even), ["real", "back.png"]);
+}
+
+/// Side by side where there's room for 480, one under the other where there isn't, without asking
+/// how wide the window is: some newsletters do this.
+#[test]
+fn columns_that_stack_by_arithmetic() {
+    let column = "<div style='display:inline-block;width:50%;min-width:10px;max-width:100%;width:calc(230400px - 48000%);min-width:calc(50%);background:red'>a</div>";
+    let html = format!("<div style='font-size:0'>{column}{column}</div>");
+    assert_eq!(boxes(&page(&html, 500.)).iter().map(|(x, _, width, _)| (*x, *width)).collect::<Vec<_>>(), [(0., 250.), (250., 250.)]);
+    assert_eq!(boxes(&page(&html, 400.)).iter().map(|(x, _, width, _)| (*x, *width)).collect::<Vec<_>>(), [(0., 400.), (0., 400.)]);
+}
+
+#[test]
+fn newspaper_columns() {
+    let html = format!("<div style='columns:2;column-gap:10px'>{}</div>", "<div style='height:20px;background:red'>a</div>".repeat(4));
+    assert_eq!(boxes(&page(&html, 110.)), [(0., 0., 50., 20.), (0., 20., 50., 20.), (60., 0., 50., 20.), (60., 20., 50., 20.)]);
 }
 
 #[test]
@@ -223,6 +241,15 @@ fn what_is_hidden_takes_no_room() {
         <script>alert(1)</script><style>x</style><input value=a><iframe src=x>f</iframe>shown";
     let page = page(html, 500.);
     assert_eq!(texts(&page), [text("shown", 0., 10.5)]);
+}
+
+#[test]
+fn what_is_clipped_away_is_gone() {
+    let html = "<div style='width:0;height:0;overflow:hidden'>preview preview</div><div style='max-height:20px;overflow:hidden'>a<br>b<br>c</div>d";
+    let page = page(html, 500.);
+    let shown: Vec<String> = texts(&page).into_iter().map(|(text, ..)| text).collect();
+    assert_eq!(shown, ["a", "b", "d"]);
+    assert_eq!(page.height, 35.);
 }
 
 #[test]

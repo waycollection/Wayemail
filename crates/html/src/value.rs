@@ -29,7 +29,8 @@ pub struct Scale {
 /// Reads a length. `auto` and what isn't known is nothing.
 pub fn length(text: &str, scale: Scale) -> Option<Length> {
     let text = text.trim().to_ascii_lowercase();
-    if let Some(inner) = text.strip_prefix("calc(").and_then(|rest| rest.strip_suffix(')')) {
+    let plain = text.strip_prefix("-webkit-").or(text.strip_prefix("-moz-")).unwrap_or(&text);
+    if let Some(inner) = plain.strip_prefix("calc(").and_then(|rest| rest.strip_suffix(')')) {
         return calc(inner, scale);
     }
     let split = text
@@ -37,7 +38,7 @@ pub fn length(text: &str, scale: Scale) -> Option<Length> {
         .unwrap_or(text.len());
     let number: f32 = text[..split].parse().ok().filter(|number: &f32| number.is_finite())?;
     // Longer than any page, and pages of that size are only made to break something.
-    let number = number.clamp(-20_000., 20_000.);
+    let number = number.clamp(-1e6, 1e6);
     let pixels = match text[split..].trim() {
         "%" => return Some(Length { share: number / 100., pixels: 0. }),
         "px" | "" => number,
@@ -228,7 +229,7 @@ mod tests {
         assert_eq!(px("-2"), Some(-2.));
         assert_eq!(px("10vw"), Some(50.));
         assert_eq!((px("auto"), px(""), px("px"), px("1e9px"), px("NaN")), (None, None, None, None, None));
-        assert_eq!(px("99999999px"), Some(20_000.));
+        assert_eq!(px("99999999px"), Some(1e6));
         assert_eq!(length("50%", SCALE), Some(Length { share: 0.5, pixels: 0. }));
         assert_eq!(length("calc(100% - 20px)", SCALE), Some(Length { share: 1., pixels: -20. }));
         assert_eq!(length("calc(100%/3 + 1em)", SCALE).unwrap().pixels, 10.);

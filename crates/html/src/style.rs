@@ -118,6 +118,8 @@ pub struct Style {
     pub clears: bool,
     /// A table's, which stands over it.
     pub caption: bool,
+    /// A picture's height for each of its width, as its attributes say: known before it's here.
+    pub aspect: Option<f32>,
     /// How many columns and rows a cell takes.
     pub spans: (usize, usize),
     /// Top, right, bottom, left. Nothing is `auto`.
@@ -137,9 +139,13 @@ pub struct Style {
     /// Width and height include padding and border.
     pub border_box: bool,
     pub opacity: f32,
+    /// What doesn't fit isn't shown.
+    pub clips: bool,
     /// The gap between a flex box's children.
     pub gap: f32,
     pub column: bool,
+    /// How many columns its blocks go in, as a newspaper's do.
+    pub columns: usize,
     pub grows: bool,
     /// Between a flex box's children: 0 at the start, 0.5 in the middle, 1 at the end.
     pub justify: Align,
@@ -183,6 +189,7 @@ impl Style {
             float: Float::None,
             clears: false,
             caption: false,
+            aspect: None,
             spans: (1, 1),
             margin: [Some(Length::px(0.)); 4],
             padding: [Length::px(0.); 4],
@@ -199,8 +206,10 @@ impl Style {
             max_height: None,
             border_box: false,
             opacity: 1.,
+            clips: false,
             gap: 0.,
             column: false,
+            columns: 1,
             grows: false,
             justify: Align::Start,
             spread: false,
@@ -609,6 +618,14 @@ fn attributes(path: &Path<'_>, around: &Style, style: &mut Style, scale: Scale) 
         }
         "img" => {
             (style.width, style.height) = (size("width"), size("height"));
+            if let (Some(width), Some(height)) = (style.width, style.height)
+                && width.share == 0.
+                && height.share == 0.
+                && width.pixels > 2.
+                && height.pixels > 2.
+            {
+                style.aspect = Some(height.pixels / width.pixels);
+            }
             if let Some(border) = node.attribute("border").and_then(|text| length(text, scale)) {
                 style.border = [Border { width: border.pixels.clamp(0., 100.), color: style.font.color }; 4];
             }
@@ -789,7 +806,19 @@ fn set(style: &mut Style, name: &str, value: &str, around: &Style, page: f32) {
     let word = lower.as_str();
     let inherits = word == "inherit";
     let read = |text: &str| length(text, scale);
-    let least = |text: &str| read(text).map(|length| Length { share: length.share.max(0.), pixels: if length.share == 0. { length.pixels.max(0.) } else { length.pixels } });
+    // Never less than nothing. `calc(1000px - 200%)` may be, or not: that's seen once it's known of
+    // what.
+    let least = |text: &str| {
+        read(text).map(|length| match length {
+            Length { share, pixels } if share == 0. || pixels == 0. => Length { share: share.max(0.), pixels: pixels.max(0.) },
+            both => both,
+        })
+    };
+    // What isn't understood changes nothing.
+    let sized = |text: &str, before: Option<Length>| match text {
+        "auto" | "none" | "initial" | "unset" | "inherit" => None,
+        text => least(text).or(before),
+    };
     match name {
         "display" => {
             style.display = match word {
@@ -923,13 +952,14 @@ fn set(style: &mut Style, name: &str, value: &str, around: &Style, page: f32) {
                 _ => Float::None,
             };
         }
+        "overflow" | "overflow-y" => style.clips = matches!(word, "hidden" | "clip"),
         "clear" => style.clears = word != "none",
-        "width" => style.width = least(word),
-        "height" => style.height = least(word),
-        "min-width" => style.min_width = least(word),
-        "max-width" => style.max_width = least(word),
-        "min-height" => style.min_height = least(word),
-        "max-height" => style.max_height = least(word),
+        "width" => style.width = sized(word, style.width),
+        "height" => style.height = sized(word, style.height),
+        "min-width" => style.min_width = sized(word, style.min_width),
+        "max-width" => style.max_width = sized(word, style.max_width),
+        "min-height" => style.min_height = sized(word, style.min_height),
+        "max-height" => style.max_height = sized(word, style.max_height),
         "box-sizing" => style.border_box = word == "border-box",
         "border-collapse" => style.collapses = word == "collapse",
         "border-spacing" => {
@@ -995,6 +1025,10 @@ fn set(style: &mut Style, name: &str, value: &str, around: &Style, page: f32) {
             style.breaks_words = !matches!(word, "normal" | "keep-all") || style.breaks_words;
         }
         "gap" | "column-gap" => style.gap = read(word).map_or(0., |length| length.pixels.max(0.)),
+        "columns" | "column-count" => {
+            let count = css::split(word, char::is_whitespace).into_iter().find_map(|word| word.parse::<usize>().ok());
+            style.columns = count.unwrap_or(1).clamp(1, 6);
+        }
         "flex-direction" => style.column = word.starts_with("column"),
         "flex" | "flex-grow" => style.grows = word.split(' ').next().and_then(|grow| grow.parse::<f32>().ok()).is_some_and(|grow| grow > 0.) || word == "auto",
         "justify-content" => {
