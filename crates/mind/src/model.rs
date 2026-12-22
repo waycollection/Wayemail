@@ -1,31 +1,16 @@
-//! The model itself: read from a GGUF file, and run by candle.
+//! The model itself, Qwen3: read from a GGUF file, and run by candle.
 
 use crate::{clean, prepare};
-use candle_core::{D, DType, Device, Result, Tensor, bail, quantized::gguf_file};
-use candle_transformers::models::{quantized_gemma3 as gemma3, quantized_lfm2 as lfm2, quantized_qwen3 as qwen3};
+use candle_core::{D, DType, Device, Result, Tensor, quantized::gguf_file};
+use candle_transformers::models::quantized_qwen3::ModelWeights;
 use std::{fs::File, io::BufReader, path::Path};
 use tokenizers::Tokenizer;
 
 /// How many tokens an answer may have.
 const LONGEST: usize = 36;
 
-/// The families it knows, each with its own way of being spoken to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Qwen3,
-    Lfm2,
-    Gemma3,
-}
-
-enum Model {
-    Qwen3(qwen3::ModelWeights),
-    Lfm2(lfm2::ModelWeights),
-    Gemma3(gemma3::ModelWeights),
-}
-
 pub struct Mind {
-    model: Model,
-    kind: Kind,
+    model: ModelWeights,
     tokenizer: Tokenizer,
     device: Device,
     /// What ends an answer.
@@ -56,19 +41,15 @@ const EXAMPLES: [(&str, &str); 4] = [
 ];
 
 impl Mind {
-    pub fn open(kind: Kind, weights: &Path, tokenizer: &Path) -> Result<Self> {
+    pub fn open(weights: &Path, tokenizer: &Path) -> Result<Self> {
         // The first graphics card, if this was built for one and there is one.
         let device = Device::cuda_if_available(0).unwrap_or(Device::Cpu);
         let tokenizer = Tokenizer::from_file(tokenizer).map_err(candle_core::Error::wrap)?;
         let mut file = BufReader::new(File::open(weights)?);
         let content = gguf_file::Content::read(&mut file)?;
-        let model = match kind {
-            Kind::Qwen3 => Model::Qwen3(qwen3::ModelWeights::from_gguf(content, &mut file, &device)?),
-            Kind::Lfm2 => Model::Lfm2(lfm2::ModelWeights::from_gguf(content, &mut file, &device)?),
-            Kind::Gemma3 => Model::Gemma3(gemma3::ModelWeights::from_gguf(content, &mut file, &device)?),
-        };
-        let ends = ["<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>"].iter().filter_map(|end| tokenizer.token_to_id(end)).collect();
-        Ok(Self { model, kind, tokenizer, device, ends })
+        let model = ModelWeights::from_gguf(content, &mut file, &device)?;
+        let ends = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|end| tokenizer.token_to_id(end)).collect();
+        Ok(Self { model, tokenizer, device, ends })
     }
 
     pub fn on_graphics_card(&self) -> bool {
@@ -76,70 +57,30 @@ impl Mind {
     }
 
     /// The whole of what the model reads: the question, the examples, and the message.
-    fn prompt(&self, message: &str) -> String {
-        let mut prompt = String::new();
-        let mut turns: Vec<(&str, String)> = Vec::new();
-        for (at, (email, line)) in EXAMPLES.iter().enumerate() {
-            // Gemma has no one but the user to be told by.
-            let told = at == 0 && self.kind == Kind::Gemma3;
-            turns.push(("user", if told { format!("{ASK}\n\n{email}") } else { (*email).to_owned() }));
-            turns.push(("model", (*line).to_owned()));
+    fn prompt(message: &str) -> String {
+        let mut prompt = format!("<|im_start|>system\n{ASK}<|im_end|>\n");
+        for (email, line) in EXAMPLES {
+            prompt.push_str(&format!("<|im_start|>user\n{email}<|im_end|>\n<|im_start|>assistant\n{line}<|im_end|>\n"));
         }
-        turns.push(("user", message.to_owned()));
-        match self.kind {
-            Kind::Gemma3 => {
-                prompt.push_str("<bos>");
-                for (who, text) in turns {
-                    prompt.push_str(&format!("<start_of_turn>{who}\n{text}<end_of_turn>\n"));
-                }
-                prompt.push_str("<start_of_turn>model\n");
-            }
-            Kind::Qwen3 | Kind::Lfm2 => {
-                if self.kind == Kind::Lfm2 {
-                    prompt.push_str("<|startoftext|>");
-                }
-                prompt.push_str(&format!("<|im_start|>system\n{ASK}<|im_end|>\n"));
-                for (who, text) in turns {
-                    let who = if who == "model" { "assistant" } else { who };
-                    prompt.push_str(&format!("<|im_start|>{who}\n{text}<|im_end|>\n"));
-                }
-                prompt.push_str("<|im_start|>assistant\n");
-                if self.kind == Kind::Qwen3 {
-                    // It would think first, for longer than this takes.
-                    prompt.push_str("<think>\n\n</think>\n\n");
-                }
-            }
-        }
+        // It would think first, for longer than this takes: it's told that it did.
+        prompt.push_str(&format!("<|im_start|>user\n{message}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"));
         prompt
     }
 
     fn forward(&mut self, tokens: &[u32], at: usize) -> Result<u32> {
         let input = Tensor::new(tokens, &self.device)?.unsqueeze(0)?;
-        let scores = match &mut self.model {
-            Model::Qwen3(model) => model.forward(&input, at)?,
-            Model::Lfm2(model) => model.forward(&input, at)?,
-            Model::Gemma3(model) => model.forward(&input, at)?,
-        };
-        // Of the last token, whichever way the model gives them.
-        let scores = scores.squeeze(0)?.to_dtype(DType::F32)?;
-        let scores = match scores.rank() {
-            1 => scores,
-            2 => scores.get(scores.dim(0)? - 1)?,
-            _ => bail!("scores of a shape that isn't known"),
-        };
+        let scores = self.model.forward(&input, at)?.squeeze(0)?.to_dtype(DType::F32)?;
         scores.argmax(D::Minus1)?.to_scalar::<u32>()
     }
 
     /// What it says to a message, as it says it. `stop` is looked at between words.
     pub fn answer(&mut self, from: &str, subject: &str, text: &str, stop: &dyn Fn() -> bool) -> Result<String> {
         // Nothing in a message may end its turn and begin another.
-        let safe = |text: &str| text.replace("<|", "< |").replace("<start_of_turn>", "").replace("<end_of_turn>", "").replace("<bos>", "");
+        let safe = |text: &str| text.replace("<|", "< |");
         let message = format!("From: {}\nSubject: {}\n\n{}", safe(from), safe(subject), safe(text));
-        let encoded = self.tokenizer.encode(self.prompt(&message), false).map_err(candle_core::Error::wrap)?;
+        let encoded = self.tokenizer.encode(Self::prompt(&message), false).map_err(candle_core::Error::wrap)?;
         let prompt = encoded.get_ids().to_vec();
-        if let Model::Qwen3(model) = &mut self.model {
-            model.clear_kv_cache();
-        }
+        self.model.clear_kv_cache();
         let mut next = self.forward(&prompt, 0)?;
         let mut answer = Vec::new();
         while !self.ends.contains(&next) && answer.len() < LONGEST && !stop() {

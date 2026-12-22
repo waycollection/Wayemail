@@ -249,9 +249,34 @@ pub fn settings_name(settings: &Settings, address: &str) -> String {
 pub const SIDEBAR: (f32, f32) = (150., 420.);
 pub const LIST: (f32, f32) = (220., 720.);
 
+impl Settings {
+    /// Whether a message's pictures are got from the internet without asking. `known` is whether
+    /// the user wrote to its sender before.
+    pub fn shows_pictures(&self, sender: &str, known: bool, spam: bool) -> bool {
+        let allowed = self.picture_senders.iter().any(|allowed| allowed.eq_ignore_ascii_case(sender));
+        !spam && (allowed || self.pictures == Pictures::Always || (self.pictures == Pictures::Known && known))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_are_shown_from_whom_the_setting_says() {
+        let mut settings = Settings { picture_senders: vec!["news@example.com".into()], ..Settings::default() };
+        let shows = |settings: &Settings, sender: &str, known, spam| settings.shows_pictures(sender, known, spam);
+        assert!(!shows(&settings, "lina@example.com", true, false), "asks first");
+        assert!(shows(&settings, "News@Example.com", false, false), "allowed for good");
+        settings.pictures = Pictures::Known;
+        assert!(shows(&settings, "lina@example.com", true, false));
+        assert!(!shows(&settings, "stranger@example.com", false, false));
+        settings.pictures = Pictures::Always;
+        assert!(shows(&settings, "stranger@example.com", false, false));
+        // Anyone can write any sender's name on spam.
+        assert!(!shows(&settings, "lina@example.com", true, true));
+        assert!(!shows(&settings, "news@example.com", false, true));
+    }
 
     fn read(text: &str) -> Settings {
         let folder = tempfile::tempdir().unwrap();

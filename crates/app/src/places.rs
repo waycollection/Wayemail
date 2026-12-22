@@ -1,6 +1,7 @@
 //! Where Wayemail keeps things.
 
 use std::{
+    fs::{File, TryLockError},
     io,
     os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
@@ -25,6 +26,22 @@ pub fn settings() -> PathBuf {
 
 pub fn crash_log() -> PathBuf {
     base("XDG_CACHE_HOME", ".cache").join("crash.log")
+}
+
+/// Has the mail here to itself for as long as what it gives is kept, or nothing if another
+/// Wayemail has it: two would each send what's on its way out.
+pub fn hold() -> io::Result<Option<File>> {
+    hold_in(&base("XDG_DATA_HOME", ".local/share"))
+}
+
+fn hold_in(folder: &Path) -> io::Result<Option<File>> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+    let file = File::options().create(true).truncate(false).write(true).open(folder.join("lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// What can be made or got again.
@@ -90,6 +107,16 @@ fn mail_in(folder: &Path, address: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_at_a_time_has_the_mail() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = hold_in(folder.path()).unwrap();
+        assert!(first.is_some());
+        assert!(hold_in(folder.path()).unwrap().is_none());
+        drop(first);
+        assert!(hold_in(folder.path()).unwrap().is_some());
+    }
 
     #[test]
     fn an_address_never_leaves_the_folder() {

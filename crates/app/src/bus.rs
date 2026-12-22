@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex, PoisonError, mpsc},
 };
-use zbus::{blocking::Connection, zvariant::Value};
+use zbus::{blocking::Connection, fdo::RequestNameFlags, zvariant::Value};
 
 const NAME: &str = "io.github.wayemail.Wayemail";
 const PATH: &str = "/io/github/wayemail/Wayemail";
@@ -70,10 +70,15 @@ pub struct Taken;
 
 /// Takes Wayemail's name on the bus. Without a bus there's nothing, and everything else works.
 pub fn start(asked: mpsc::Sender<Asked>) -> Result<Option<Bus>, Taken> {
+    start_as(NAME, asked)
+}
+
+fn start_as(name: &'static str, asked: mpsc::Sender<Asked>) -> Result<Option<Bus>, Taken> {
     let connection = zbus::blocking::connection::Builder::session()
-        .and_then(|builder| builder.name(NAME))
         .and_then(|builder| builder.serve_at(PATH, Own(asked.clone())))
-        .and_then(|builder| builder.build());
+        .and_then(|builder| builder.build())
+        // Not through the builder: it waits in line for a name that's taken, and says nothing.
+        .and_then(|connection| connection.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()).map(|_| connection));
     let connection = match connection {
         Ok(connection) => connection,
         Err(zbus::Error::NameTaken) => return Err(Taken),
@@ -192,6 +197,17 @@ impl Bus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two would each send what's on its way out.
+    #[test]
+    fn a_second_one_is_told_that_theres_one() {
+        const NAME: &str = "io.github.wayemail.Test";
+        let Ok(Some(_first)) = start_as(NAME, mpsc::channel().0) else {
+            eprintln!("no session bus here: not tested");
+            return;
+        };
+        assert!(matches!(start_as(NAME, mpsc::channel().0), Err(Taken)));
+    }
 
     #[test]
     fn marks_in_mail_arent_marks_in_notifications() {

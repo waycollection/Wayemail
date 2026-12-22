@@ -27,6 +27,7 @@ url = "2"
 # The session bus: one instance, and notifications.
 zbus = "5"
 sha2 = "0.10"
+libc = "0.2"
 toml = "0.9"
 
 [features]

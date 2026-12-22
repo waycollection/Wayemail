@@ -13,7 +13,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use wayemail_mind::{Kind, Mind};
+use wayemail_mind::Mind;
 use wayemail_store::Store;
 use wayemail_sync::now;
 
@@ -45,7 +45,7 @@ const PARTS: [Part; 2] = [
 /// Older mail than this isn't summed up, in seconds.
 const SINCE: i64 = 30 * 24 * 60 * 60;
 
-/// The model takes a gigabyte of memory: it's let go of after resting this long.
+/// The model takes up to two gigabytes of memory: it's let go of after resting this long.
 const REST: Duration = Duration::from_secs(45);
 
 /// How it's doing, for the settings.
@@ -95,6 +95,9 @@ impl Summaries {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         std::thread::spawn(move || {
+            // Whatever else runs goes first. What the model starts takes after this thread.
+            // SAFETY: it takes and gives numbers only. On Linux it's about this thread alone.
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
             if let Err(why) = work(accounts, &ordered, &tell, &stopped) {
                 tell.send(News::State(State::Failed(why))).ok();
             }
@@ -168,7 +171,7 @@ fn some(file: &Path, mind: &mut Option<Mind>, folder: &Path, tell: &Sender<News>
                 let mind = match mind {
                     Some(mind) => mind,
                     None => {
-                        let opened = Mind::open(Kind::Qwen3, &folder.join(PARTS[0].name), &folder.join(PARTS[1].name));
+                        let opened = Mind::open(&folder.join(PARTS[0].name), &folder.join(PARTS[1].name));
                         mind.insert(opened.map_err(|error| format!("The model can't be opened: {error}"))?)
                     }
                 };

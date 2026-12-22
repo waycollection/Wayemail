@@ -216,7 +216,7 @@ fn gather(pieces: Vec<Piece>, own: &Style, link: Option<u32>) -> Content {
             _ => true,
         })
     };
-    let mut close = |lines: &mut Vec<Inline>, blocks: &mut Vec<Boxed>| {
+    let close = |lines: &mut Vec<Inline>, blocks: &mut Vec<Boxed>| {
         let lines = std::mem::take(lines);
         if shows(&lines) {
             blocks.push(Boxed::around(own, Display::Block, Content::Lines(lines), link));

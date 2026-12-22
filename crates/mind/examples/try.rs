@@ -1,7 +1,7 @@
-//! What a model makes of made-up mail, and how long it takes: `try KIND MODEL.gguf TOKENIZER.json`.
+//! What a model makes of made-up mail, and how long it takes: `try MODEL.gguf TOKENIZER.json`.
 
 use std::{path::Path, time::Instant};
-use wayemail_mind::{Kind, Mind, clean, prepare};
+use wayemail_mind::{Mind, clean, prepare};
 
 const MAIL: &[(&str, &str, &str)] = &[
     ("College Board", "CSS Profile Update – December 21, 2026", "As you may know, College Board temporarily took the CSS Profile system offline to protect our users from unauthorized activity. We recognize that not having access to this system may have been stressful, especially with financial aid deadlines on your mind. We want to share an update on where things stand.\n\nWe expect CSS Profile will open to students by January 15, 2027. You do not need to take any action with College Board before then. In the meantime, please continue to follow each college's guidance on deadlines and financial aid requirements."),
@@ -18,13 +18,8 @@ const MAIL: &[(&str, &str, &str)] = &[
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let kind = match arguments[0].as_str() {
-        "qwen3" => Kind::Qwen3,
-        "lfm2" => Kind::Lfm2,
-        _ => Kind::Gemma3,
-    };
     let began = Instant::now();
-    let mut mind = Mind::open(kind, Path::new(&arguments[1]), Path::new(&arguments[2])).expect("a model");
+    let mut mind = Mind::open(Path::new(&arguments[0]), Path::new(&arguments[1])).expect("a model");
     println!("opened in {:?}, on a graphics card: {}", began.elapsed(), mind.on_graphics_card());
     for (from, subject, text) in MAIL {
         let began = Instant::now();

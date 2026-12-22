@@ -7,4 +7,4 @@ mod check;
 mod model;
 
 pub use check::{clean, prepare};
-pub use model::{Kind, Mind};
+pub use model::Mind;

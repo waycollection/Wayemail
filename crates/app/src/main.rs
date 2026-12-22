@@ -27,12 +27,25 @@ mod window;
 use std::{path::PathBuf, sync::mpsc, time::Duration};
 use waykit::{App, QuitMode, Theme, application, prelude::*};
 
+/// Has the mail to itself, or says why it can't.
+fn hold() -> Option<std::fs::File> {
+    match places::hold() {
+        Ok(Some(held)) => return Some(held),
+        Ok(None) => eprintln!("wayemail: another Wayemail is running"),
+        Err(error) => eprintln!("wayemail: the folder for mail can't be used: {error}"),
+    }
+    None
+}
+
 fn main() {
     keep_crashes();
     keep_shaders();
     summaries::leave_room();
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--sync-once") {
+        let Some(_held) = hold() else {
+            std::process::exit(1);
+        };
         if let Err(error) = once::run() {
             eprintln!("wayemail: {error}");
             std::process::exit(1);
@@ -62,6 +75,11 @@ fn main() {
             }
         }
     };
+    // Without a bus, two would know nothing of each other.
+    let held = if demo.is_none() { hold() } else { None };
+    if demo.is_none() && held.is_none() {
+        std::process::exit(1);
+    }
     if !address.is_empty() {
         asks.send(bus::Asked::Write { address: address.clone(), token: bus::token() }).ok();
     }
@@ -131,6 +149,7 @@ fn main() {
             window::open(&mail, cx);
         }
     });
+    drop(held);
 }
 
 /// Gives NVIDIA's driver a folder of Wayemail's own for compiled shaders. The one all apps share

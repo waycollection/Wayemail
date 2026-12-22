@@ -85,6 +85,8 @@ pub struct Opened {
     pub body: Option<Arc<Body>>,
     /// Google couldn't give it.
     pub lacks_body: bool,
+    /// The user wrote to its sender before.
+    pub known: bool,
     pub unfolded: bool,
     /// A very long text shown whole.
     pub whole: bool,
@@ -123,7 +125,7 @@ pub struct Editing {
 }
 
 /// A message, its body if it's here, and whether it couldn't be had.
-type ReadMessage = (Header, Option<Arc<Body>>, bool);
+type ReadMessage = (Header, Option<Arc<Body>>, bool, bool);
 
 /// What's read of the stores in the background, all at once.
 struct Read {
@@ -848,7 +850,7 @@ impl Mail {
         self.opened = messages
             .into_iter()
             .enumerate()
-            .map(|(at, (header, body, lacks_body))| {
+            .map(|(at, (header, body, lacks_body, wrote_to))| {
                 let known = before.iter().find(|opened| opened.header.msgid == header.msgid);
                 Opened {
                     // Newest open, and what wasn't read yet.
@@ -862,6 +864,7 @@ impl Mail {
                     header,
                     body,
                     lacks_body,
+                    known: wrote_to,
                 }
             })
             .collect();
@@ -1584,7 +1587,8 @@ fn read_thread(
             None => store.body(header.msgid)?.map(|raw| Arc::new(Body::read(&raw))),
         };
         let lacks_body = body.is_none() && store.lacks_body(header.msgid)?;
-        messages.push((header, body, lacks_body));
+        let known = store.wrote_to(&header.from_address)?;
+        messages.push((header, body, lacks_body, known));
     }
     Ok(messages)
 }

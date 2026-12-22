@@ -7110,6 +7110,7 @@ dependencies = [
  "futures",
  "image",
  "jiff",
+ "libc",
  "mail-parser",
  "palette",
  "sha2 0.10.9",
