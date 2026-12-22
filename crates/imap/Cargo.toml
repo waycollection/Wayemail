@@ -1,0 +1,15 @@
+[package]
+name = "wayemail-imap"
+description = "A small IMAP client for Gmail, with its extensions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wayemail-auth.workspace = true
+wayemail-store.workspace = true
+base64 = "0.22"
+mail-parser = "1"
+rustls = "0.23"
+rustls-platform-verifier = "0.7"

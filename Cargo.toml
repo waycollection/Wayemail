@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 wayemail-auth = { path = "crates/auth" }
 wayemail-store = { path = "crates/store" }
+wayemail-imap = { path = "crates/imap" }
 
 # Built for speed: what's shipped.
 [profile.release]

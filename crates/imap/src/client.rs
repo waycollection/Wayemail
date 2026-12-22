@@ -1,0 +1,143 @@
+//! The connection: commands go out, answers come in.
+
+use crate::{
+    ImapError, Result,
+    parse::{literal, values},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rustls_platform_verifier::ConfigVerifierExt as _;
+use std::{
+    io::{BufRead as _, BufReader, Read, Write},
+    net::{TcpStream, ToSocketAddrs as _},
+    sync::Arc,
+    time::Duration,
+};
+use wayemail_auth::AccessToken;
+
+const HOST: &str = "imap.gmail.com";
+const PORT: u16 = 993;
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Gmail takes mail up to 50 MB. More than this in one piece isn't mail.
+const LONGEST: usize = 128 * 1024 * 1024;
+
+pub type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+pub struct Client<S: Read + Write> {
+    stream: BufReader<S>,
+    commands: u32,
+    /// The folder with `\Trash`, once All Mail was opened.
+    pub(crate) trash: Option<Vec<u8>>,
+}
+
+/// Connects to Gmail, with its certificate checked as the system does.
+pub fn connect() -> Result<Client<TlsStream>> {
+    let secure = |error: rustls::Error| ImapError::Protocol(error.to_string());
+    let config = rustls::ClientConfig::with_platform_verifier().map_err(secure)?;
+    let name = HOST.try_into().map_err(|_| ImapError::Protocol("a bad host name".into()))?;
+    let session = rustls::ClientConnection::new(Arc::new(config), name).map_err(secure)?;
+    let addresses = (HOST, PORT).to_socket_addrs().map_err(lost)?;
+    let stream = addresses
+        .into_iter()
+        .find_map(|address| TcpStream::connect_timeout(&address, Duration::from_secs(10)).ok())
+        .ok_or(ImapError::Disconnected)?;
+    stream.set_read_timeout(Some(PATIENCE)).map_err(lost)?;
+    stream.set_write_timeout(Some(PATIENCE)).map_err(lost)?;
+    stream.set_nodelay(true).ok();
+    Client::new(rustls::StreamOwned::new(session, stream))
+}
+
+fn lost(_: std::io::Error) -> ImapError {
+    ImapError::Disconnected
+}
+
+impl<S: Read + Write> Client<S> {
+    /// Speaks IMAP over a stream, once the server has greeted.
+    pub fn new(stream: S) -> Result<Self> {
+        let mut client = Self {
+            stream: BufReader::new(stream),
+            commands: 0,
+            trash: None,
+        };
+        let greeting = client.answer()?;
+        if !greeting.starts_with(b"* OK") {
+            return Err(ImapError::Protocol("no greeting".into()));
+        }
+        Ok(client)
+    }
+
+    pub fn authenticate(&mut self, address: &str, token: &AccessToken) -> Result<()> {
+        let who = STANDARD.encode(format!("user={address}\x01auth=Bearer {}\x01\x01", token.secret()));
+        match self.command(&format!("AUTHENTICATE XOAUTH2 {who}")) {
+            Err(ImapError::Refused(_)) => Err(ImapError::SignInRefused),
+            other => other.map(|_| ()),
+        }
+    }
+
+    pub fn capabilities(&mut self) -> Result<Vec<String>> {
+        let answers = self.command("CAPABILITY")?;
+        let words = answers.iter().filter_map(|answer| answer.strip_prefix(b"CAPABILITY"));
+        Ok(words
+            .flat_map(values)
+            .map(|word| String::from_utf8_lossy(word.bytes()).into_owned())
+            .collect())
+    }
+
+    /// Sends a command and waits until it's done. Gives the answers before that, without their
+    /// `* `.
+    pub(crate) fn command(&mut self, command: &str) -> Result<Vec<Vec<u8>>> {
+        self.commands += 1;
+        let tag = format!("w{} ", self.commands);
+        self.send(&format!("{tag}{command}\r\n"))?;
+        let mut answers = Vec::new();
+        loop {
+            let mut answer = self.answer()?;
+            if answer.starts_with(b"* BYE") {
+                return Err(ImapError::Disconnected);
+            } else if answer.starts_with(b"* ") {
+                answer.drain(..2);
+                answers.push(answer);
+            } else if answer.starts_with(b"+") {
+                // Only ever why signing in failed: an empty line has it go on to say so.
+                self.send("\r\n")?;
+            } else if let Some(result) = answer.strip_prefix(tag.as_bytes()) {
+                let text = String::from_utf8_lossy(result);
+                let (result, why) = text.trim_end().split_once(' ').unwrap_or((text.trim_end(), ""));
+                return match result.to_ascii_uppercase().as_str() {
+                    "OK" => Ok(answers),
+                    "NO" => Err(ImapError::Refused(why.into())),
+                    _ => Err(ImapError::Protocol(why.into())),
+                };
+            }
+        }
+    }
+
+    fn send(&mut self, text: &str) -> Result<()> {
+        let stream = self.stream.get_mut();
+        stream.write_all(text.as_bytes()).map_err(lost)?;
+        stream.flush().map_err(lost)
+    }
+
+    /// One answer: a line, with the literals in it and what follows them.
+    fn answer(&mut self) -> Result<Vec<u8>> {
+        let mut answer = Vec::new();
+        loop {
+            let from = answer.len();
+            let room = LONGEST.saturating_sub(from) as u64;
+            self.stream.by_ref().take(room).read_until(b'\n', &mut answer).map_err(lost)?;
+            let Some(line) = answer[from..].strip_suffix(b"\r\n") else {
+                return Err(ImapError::Disconnected);
+            };
+            let Some(length) = literal(line) else {
+                return Ok(answer);
+            };
+            if length > LONGEST - answer.len().min(LONGEST) {
+                return Err(ImapError::Protocol("an answer that's too long".into()));
+            }
+            let read = self.stream.by_ref().take(length as u64).read_to_end(&mut answer).map_err(lost)?;
+            if read < length {
+                return Err(ImapError::Disconnected);
+            }
+        }
+    }
+}

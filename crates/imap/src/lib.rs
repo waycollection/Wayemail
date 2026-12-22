@@ -1,0 +1,69 @@
+//! A small IMAP client for Gmail: only what Wayemail asks for, with Gmail's own message ids,
+//! threads and labels.
+
+mod client;
+mod gmail;
+mod parse;
+
+pub use client::{Client, TlsStream, connect};
+
+use std::fmt;
+use wayemail_store::{Action, Header};
+
+/// All Mail, as it was when it was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Selected {
+    pub uidvalidity: u32,
+    pub uidnext: u32,
+    pub exists: u32,
+    pub modseq: u64,
+}
+
+/// What a message's flags and labels are now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub uid: u32,
+    pub seen: bool,
+    pub starred: bool,
+    pub labels: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImapError {
+    Disconnected,
+    SignInRefused,
+    /// Google said no, and why.
+    Refused(String),
+    /// Something that isn't IMAP as we know it.
+    Protocol(String),
+}
+
+impl fmt::Display for ImapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disconnected => f.write_str("The connection to Gmail was lost"),
+            Self::SignInRefused => f.write_str("Gmail didn't take the sign-in"),
+            Self::Refused(why) => write!(f, "Gmail refused: {why}"),
+            Self::Protocol(what) => write!(f, "Gmail's answer wasn't understood: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for ImapError {}
+
+pub type Result<T> = std::result::Result<T, ImapError>;
+
+/// All Mail at Google. Select it before anything else.
+pub trait Mailbox {
+    fn select_all_mail(&mut self) -> Result<Selected>;
+    /// Messages numbered from `from` to `to`, both included.
+    fn headers(&mut self, from: u32, to: u32) -> Result<Vec<Header>>;
+    /// The whole message, without marking it read. Nothing if it's gone.
+    fn body(&mut self, uid: u32) -> Result<Option<Vec<u8>>>;
+    fn changed_since(&mut self, modseq: u64) -> Result<Vec<Changed>>;
+    fn all_uids(&mut self) -> Result<Vec<u32>>;
+    fn apply(&mut self, uid: u32, action: &Action) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,270 @@
+//! What's asked of Gmail.
+
+use crate::{
+    Changed, Client, ImapError, Mailbox, Result, Selected,
+    parse::{Value, values},
+};
+use base64::{Engine as _, alphabet, engine::GeneralPurpose, engine::general_purpose::NO_PAD};
+use mail_parser::MessageParser;
+use std::io::{Read, Write};
+use wayemail_store::{Action, Header};
+
+/// Text as an argument.
+pub fn quote(text: &str) -> Result<String> {
+    if text.contains(['\r', '\n', '\0']) {
+        return Err(ImapError::Protocol("a line break in a name".into()));
+    }
+    Ok(format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+/// A label's name: IMAP writes other than ASCII in a UTF-7 of its own (RFC 3501, 5.1.3).
+pub fn decode_label(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    let mut name = String::with_capacity(text.len());
+    let mut rest = text.as_ref();
+    while let Some((before, after)) = rest.split_once('&') {
+        name.push_str(before);
+        let decoded = after.split_once('-').and_then(|(coded, after)| Some((decode_utf7(coded)?, after)));
+        if let Some((decoded, after)) = decoded {
+            name.push_str(&decoded);
+            rest = after;
+        } else {
+            name.push('&');
+            rest = after;
+        }
+    }
+    name + rest
+}
+
+fn decode_utf7(coded: &str) -> Option<String> {
+    if coded.is_empty() {
+        return Some("&".into());
+    }
+    let bytes = GeneralPurpose::new(&alphabet::IMAP_MUTF7, NO_PAD).decode(coded).ok()?;
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|two| u16::from_be_bytes([two[0], two[1]])).collect();
+    String::from_utf16(&units).ok()
+}
+
+/// What an answer such as `12 FETCH (UID 4 ...)` says, by name.
+struct Fetched(Vec<Value>);
+
+impl Fetched {
+    fn read(answer: &[u8]) -> Option<Self> {
+        let mut values = values(answer).into_iter();
+        values.next()?;
+        if !values.next()?.is("FETCH") {
+            return None;
+        }
+        match values.next()? {
+            Value::List(items) => Some(Self(items)),
+            _ => None,
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.0.chunks_exact(2).find(|two| two[0].is(name)).map(|two| &two[1])
+    }
+
+    fn number<T: std::str::FromStr>(&self, name: &str) -> Option<T> {
+        self.get(name)?.number()
+    }
+
+    fn has_flag(&self, flag: &str) -> bool {
+        self.get("FLAGS").is_some_and(|flags| flags.list().iter().any(|value| value.is(flag)))
+    }
+
+    fn labels(&self) -> Vec<String> {
+        let labels = self.get("X-GM-LABELS").map_or(&[][..], Value::list);
+        labels
+            .iter()
+            .map(|label| match decode_label(label.bytes()) {
+                // It has been called both.
+                drafts if drafts == "\\Drafts" => "\\Draft".into(),
+                label => label,
+            })
+            .collect()
+    }
+
+    fn header(&self) -> Option<Header> {
+        let mut header = Header {
+            msgid: self.number("X-GM-MSGID")?,
+            thrid: self.number("X-GM-THRID")?,
+            uid: self.number("UID")?,
+            date: self.get("INTERNALDATE").and_then(|date| read_date(date.bytes())).unwrap_or_default(),
+            size: self.number("RFC822.SIZE").unwrap_or_default(),
+            seen: self.has_flag("\\Seen"),
+            starred: self.has_flag("\\Flagged"),
+            labels: self.labels(),
+            has_attachment: self.get("BODYSTRUCTURE").is_some_and(has_attachment),
+            ..Default::default()
+        };
+        let head = self.0.chunks_exact(2).find(|two| two[0].bytes().starts_with(b"BODY[HEADER"));
+        if let Some(message) = head.and_then(|two| MessageParser::default().parse(two[1].bytes())) {
+            header.subject = message.subject().unwrap_or_default().trim().into();
+            if let Some(from) = message.from().and_then(|from| from.first()) {
+                header.from_name = from.name().unwrap_or_default().trim().into();
+                header.from_address = from.address().unwrap_or_default().trim().into();
+            }
+            if let Some(to) = message.to() {
+                let names = to.mailboxes().filter_map(|to| to.name().or(to.address()));
+                header.to = names.map(str::trim).collect::<Vec<_>>().join(", ");
+            }
+        }
+        Some(header)
+    }
+}
+
+/// Whether a `BODYSTRUCTURE` has something attached, not only pictures within the text.
+fn has_attachment(part: &Value) -> bool {
+    let fields = part.list();
+    match fields.first() {
+        // Parts of a multipart come first, as lists.
+        Some(Value::List(_)) => fields.iter().take_while(|field| matches!(field, Value::List(_))).any(has_attachment),
+        Some(kind) => {
+            let placed = |how: &str| {
+                fields.iter().any(|field| field.list().first().is_some_and(|word| matches!(word, Value::Text(_)) && word.is(how)))
+            };
+            let within = ["TEXT", "IMAGE"].iter().any(|within| kind.is(within));
+            placed("ATTACHMENT") || !(within || placed("INLINE"))
+        }
+        None => false,
+    }
+}
+
+/// `22-Dec-2026 01:30:05 +0200`, in seconds since 1970.
+fn read_date(text: &[u8]) -> Option<i64> {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let text = std::str::from_utf8(text).ok()?;
+    let mut parts = text.split_ascii_whitespace();
+    let mut date = parts.next()?.split('-');
+    let day: i64 = date.next()?.parse().ok()?;
+    let name = date.next()?;
+    let month = MONTHS.iter().position(|month| month.eq_ignore_ascii_case(name))? as i64 + 1;
+    let year: i64 = date.next()?.parse().ok().filter(|year| (0..=9999).contains(year))?;
+    let mut time = parts.next()?.split(':').map(|part| part.parse::<i64>().ok());
+    let seconds = time.next()?? * 3600 + time.next()?? * 60 + time.next()??;
+    let zone: i64 = parts.next()?.parse().ok()?;
+    let ahead = zone / 100 * 3600 + zone % 100 * 60;
+    // Days since 1970, counting years from March, so that leap days come last.
+    let year = if month <= 2 { year - 1 } else { year };
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + of_year - 719_468;
+    Some(days * 86_400 + seconds - ahead)
+}
+
+impl<S: Read + Write> Client<S> {
+    /// The folder with an attribute, such as `\All`: their names depend on the user's language.
+    fn folders(&mut self) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+        let (mut all, mut trash) = (None, None);
+        for answer in self.command("LIST \"\" \"*\"")? {
+            let values = values(&answer);
+            let [list, attributes, _, name, ..] = values.as_slice() else {
+                continue;
+            };
+            let has = |what: &str| attributes.list().iter().any(|attribute| attribute.is(what));
+            if !list.is("LIST") {
+                continue;
+            } else if has("\\All") {
+                all = Some(name.bytes().to_vec());
+            } else if has("\\Trash") {
+                trash = Some(name.bytes().to_vec());
+            }
+        }
+        Ok((all, trash))
+    }
+
+    fn fetch(&mut self, command: &str) -> Result<impl Iterator<Item = Fetched> + use<S>> {
+        Ok(self.command(command)?.into_iter().filter_map(|answer| Fetched::read(&answer)))
+    }
+}
+
+fn name(folder: &[u8]) -> Result<String> {
+    quote(&String::from_utf8_lossy(folder))
+}
+
+impl<S: Read + Write> Mailbox for Client<S> {
+    fn select_all_mail(&mut self) -> Result<Selected> {
+        let (all, trash) = self.folders()?;
+        self.trash = trash;
+        let all = all.ok_or_else(|| {
+            ImapError::Refused("All Mail is hidden. Turn on \"Show in IMAP\" for it in Gmail's label settings".into())
+        })?;
+        let mut selected = Selected::default();
+        for answer in self.command(&format!("SELECT {} (CONDSTORE)", name(&all)?))? {
+            let text = String::from_utf8_lossy(&answer);
+            let code = |code: &str| {
+                let (_, after) = text.split_once(&format!("[{code} "))?;
+                after.split(']').next()?.trim().parse::<u64>().ok()
+            };
+            let small = |number: u64| u32::try_from(number).unwrap_or_default();
+            if let Some(number) = code("UIDVALIDITY") {
+                selected.uidvalidity = small(number);
+            } else if let Some(number) = code("UIDNEXT") {
+                selected.uidnext = small(number);
+            } else if let Some(number) = code("HIGHESTMODSEQ") {
+                selected.modseq = number;
+            } else if let Some(count) = text.trim_end().strip_suffix(" EXISTS") {
+                selected.exists = count.parse().unwrap_or_default();
+            }
+        }
+        if selected.uidvalidity == 0 || selected.uidnext == 0 {
+            return Err(ImapError::Protocol("All Mail opened without its numbers".into()));
+        }
+        Ok(selected)
+    }
+
+    fn headers(&mut self, from: u32, to: u32) -> Result<Vec<Header>> {
+        let command = format!(
+            "UID FETCH {from}:{to} (UID X-GM-MSGID X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE RFC822.SIZE \
+             BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT)])"
+        );
+        Ok(self.fetch(&command)?.filter_map(|fetched| fetched.header()).collect())
+    }
+
+    fn body(&mut self, uid: u32) -> Result<Option<Vec<u8>>> {
+        let mut found = self.fetch(&format!("UID FETCH {uid} (UID BODY.PEEK[])"))?;
+        Ok(found.find_map(|fetched| match fetched.get("BODY[]")? {
+            Value::Text(body) => Some(body.clone()),
+            _ => None,
+        }))
+    }
+
+    fn changed_since(&mut self, modseq: u64) -> Result<Vec<Changed>> {
+        let command = format!("UID FETCH 1:* (UID FLAGS X-GM-LABELS) (CHANGEDSINCE {modseq})");
+        Ok(self
+            .fetch(&command)?
+            .filter_map(|fetched| {
+                fetched.get("X-GM-LABELS")?;
+                Some(Changed {
+                    uid: fetched.number("UID")?,
+                    seen: fetched.has_flag("\\Seen"),
+                    starred: fetched.has_flag("\\Flagged"),
+                    labels: fetched.labels(),
+                })
+            })
+            .collect())
+    }
+
+    fn all_uids(&mut self) -> Result<Vec<u32>> {
+        let answers = self.command("UID SEARCH ALL")?;
+        let found = answers.iter().filter_map(|answer| answer.strip_prefix(b"SEARCH"));
+        let mut uids: Vec<u32> = found.flat_map(values).filter_map(|uid| uid.number()).collect();
+        uids.sort_unstable();
+        Ok(uids)
+    }
+
+    fn apply(&mut self, uid: u32, action: &Action) -> Result<()> {
+        let sign = |on: bool| if on { '+' } else { '-' };
+        let command = match action {
+            Action::Archive => format!("UID STORE {uid} -X-GM-LABELS.SILENT (\\Inbox)"),
+            Action::Star(on) => format!("UID STORE {uid} {}FLAGS.SILENT (\\Flagged)", sign(*on)),
+            Action::Read(on) => format!("UID STORE {uid} {}FLAGS.SILENT (\\Seen)", sign(*on)),
+            Action::Delete => {
+                let trash = self.trash.as_deref();
+                let trash = trash.ok_or_else(|| ImapError::Refused("Trash is hidden from IMAP in Gmail's settings".into()))?;
+                format!("UID MOVE {uid} {}", name(trash)?)
+            }
+        };
+        self.command(&command).map(|_| ())
+    }
+}
