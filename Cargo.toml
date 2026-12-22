@@ -13,6 +13,7 @@ wayemail-auth = { path = "crates/auth" }
 wayemail-store = { path = "crates/store" }
 wayemail-imap = { path = "crates/imap" }
 wayemail-sync = { path = "crates/sync" }
+wayemail-html = { path = "crates/html" }
 waykit = { path = "../waykit", default-features = false }
 
 # Built for speed: what's shipped.
