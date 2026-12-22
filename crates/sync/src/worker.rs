@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use wayemail_auth::{AccessToken, Account, AuthError, ClientFile, RefreshToken};
-use wayemail_imap::{ImapError, Mailbox};
+use wayemail_imap::{Client, ImapError, Mailbox, TlsStream};
 use wayemail_store::Store;
 
 /// Until new mail is told of at once (IDLE), it's looked for this often.
@@ -51,22 +51,31 @@ pub fn start(client: ClientFile, account: Account, database: PathBuf) -> Worker 
                 return;
             }
         };
-        let mut session = Session { client, account, lasting: None, token: None };
-        run(&mut || session.connect(), &mut store, &orders, &tell);
+        let mut session = Session::new(client, account);
+        run(&mut || Ok(Box::new(session.connect()?)), &mut store, &orders, &tell);
     });
     Worker { commands, events }
 }
 
+/// Connects once, for looking at an account from outside a worker.
+pub fn connect(client: ClientFile, account: Account) -> Result<Client<TlsStream>, SyncError> {
+    Session::new(client, account).connect()
+}
+
 /// Signs in to Gmail, with a token as fresh as it needs to be.
-pub(crate) struct Session {
-    pub client: ClientFile,
-    pub account: Account,
-    pub lasting: Option<RefreshToken>,
-    pub token: Option<AccessToken>,
+struct Session {
+    client: ClientFile,
+    account: Account,
+    lasting: Option<RefreshToken>,
+    token: Option<AccessToken>,
 }
 
 impl Session {
-    pub fn connect(&mut self) -> Result<Box<dyn Mailbox>, SyncError> {
+    fn new(client: ClientFile, account: Account) -> Self {
+        Self { client, account, lasting: None, token: None }
+    }
+
+    fn connect(&mut self) -> Result<Client<TlsStream>, SyncError> {
         let fresh = self.token.as_ref().is_none_or(|token| token.expires_at < Instant::now() + MARGIN);
         if fresh {
             self.refresh()?;
@@ -81,11 +90,11 @@ impl Session {
         }
     }
 
-    fn sign_in(&self) -> Result<Box<dyn Mailbox>, ImapError> {
+    fn sign_in(&self) -> Result<Client<TlsStream>, ImapError> {
         let token = self.token.as_ref().ok_or(ImapError::SignInRefused)?;
         let mut client = wayemail_imap::connect()?;
         client.authenticate(&self.account.address, token)?;
-        Ok(Box::new(client))
+        Ok(client)
     }
 
     fn refresh(&mut self) -> Result<(), SyncError> {

@@ -6,7 +6,7 @@ mod worker;
 
 pub use pass::{bodies, pass};
 pub use text::{Readable, readable, snippet};
-pub use worker::{Command, Worker, start};
+pub use worker::{Command, Worker, connect, start};
 
 use wayemail_imap::ImapError;
 
