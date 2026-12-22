@@ -1,0 +1,17 @@
+[package]
+name = "wayemail-send"
+description = "Puts messages together, and gives them to Gmail to send"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wayemail-auth.workspace = true
+wayemail-imap.workspace = true
+base64 = "0.22"
+getrandom = "0.3"
+mail-builder = "0.4"
+mail-parser = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

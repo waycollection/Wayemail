@@ -15,8 +15,6 @@ use std::{
 use wayemail_auth::AccessToken;
 use wayemail_store::Folder;
 
-const HOST: &str = "imap.gmail.com";
-const PORT: u16 = 993;
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Gmail takes mail up to 50 MB. More than this in one piece isn't mail.
@@ -49,15 +47,21 @@ pub(crate) struct Names {
     pub all: Option<Vec<u8>>,
     pub spam: Option<Vec<u8>>,
     pub trash: Option<Vec<u8>>,
+    pub drafts: Option<Vec<u8>>,
 }
 
-/// Connects to Gmail, with its certificate checked as the system does.
+/// Connects to Gmail's IMAP.
 pub fn connect() -> Result<Client<TlsStream>> {
-    let secure = |error: rustls::Error| ImapError::Protocol(error.to_string());
-    let config = rustls::ClientConfig::with_platform_verifier().map_err(secure)?;
-    let name = HOST.try_into().map_err(|_| ImapError::Protocol("a bad host name".into()))?;
-    let session = rustls::ClientConnection::new(Arc::new(config), name).map_err(secure)?;
-    let addresses = (HOST, PORT).to_socket_addrs().map_err(lost)?;
+    Client::new(secure("imap.gmail.com", 993)?)
+}
+
+/// A connection with the server's certificate checked as the system does.
+pub fn secure(host: &'static str, port: u16) -> Result<TlsStream> {
+    let failed = |error: rustls::Error| ImapError::Protocol(error.to_string());
+    let config = rustls::ClientConfig::with_platform_verifier().map_err(failed)?;
+    let name = host.try_into().map_err(|_| ImapError::Protocol("a bad host name".into()))?;
+    let session = rustls::ClientConnection::new(Arc::new(config), name).map_err(failed)?;
+    let addresses = (host, port).to_socket_addrs().map_err(lost)?;
     let stream = addresses
         .into_iter()
         .find_map(|address| TcpStream::connect_timeout(&address, Duration::from_secs(10)).ok())
@@ -65,7 +69,7 @@ pub fn connect() -> Result<Client<TlsStream>> {
     stream.set_read_timeout(Some(PATIENCE)).map_err(lost)?;
     stream.set_write_timeout(Some(PATIENCE)).map_err(lost)?;
     stream.set_nodelay(true).ok();
-    Client::new(rustls::StreamOwned::new(session, stream))
+    Ok(rustls::StreamOwned::new(session, stream))
 }
 
 /// Whether the computer slept since then: the clock went on, and the time spent awake didn't.
@@ -182,6 +186,34 @@ impl<S: Read + Write> Client<S> {
             if !ending && (happened || stop() || began.elapsed() >= patience) {
                 ending = true;
                 self.send("DONE\r\n")?;
+            }
+        }
+    }
+
+    /// Puts a message in a folder. Gives the folder's validity and the message's number there.
+    pub(crate) fn append(&mut self, start: &str, raw: &[u8]) -> Result<Option<(u32, u32)>> {
+        self.commands += 1;
+        let tag = format!("w{} ", self.commands);
+        self.send(&format!("{tag}{start} {{{}}}\r\n", raw.len()))?;
+        let mut given = false;
+        loop {
+            let answer = self.answer()?;
+            if answer.starts_with(b"+") && !given {
+                given = true;
+                let stream = self.stream.get_mut();
+                stream.write_all(raw).and_then(|()| stream.write_all(b"\r\n")).and_then(|()| stream.flush()).map_err(lost)?;
+            } else if answer.starts_with(b"* BYE") {
+                return Err(ImapError::Disconnected);
+            } else if let Some(result) = answer.strip_prefix(tag.as_bytes()) {
+                let text = String::from_utf8_lossy(result);
+                let text = text.trim_end();
+                let Some(why) = text.strip_prefix("OK") else {
+                    return Err(ImapError::Refused(text.trim_start_matches("NO ").into()));
+                };
+                // `[APPENDUID 1 42]`
+                let mut numbers = why.split("[APPENDUID ").nth(1).unwrap_or_default().split([' ', ']']);
+                let mut number = || numbers.next()?.parse().ok();
+                return Ok(number().zip(number()));
             }
         }
     }

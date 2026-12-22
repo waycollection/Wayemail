@@ -8,7 +8,11 @@ use crate::{
 use base64::{Engine as _, alphabet, engine::GeneralPurpose, engine::general_purpose::NO_PAD};
 use mail_parser::MessageParser;
 use std::io::{Read, Write};
-use wayemail_store::{Action, Folder, Header};
+use wayemail_store::{Action, Folder, Header, Recipient};
+
+/// What's read of a message's head.
+pub const FIELDS: &str =
+    "FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES REPLY-TO LIST-UNSUBSCRIBE LIST-ID PRECEDENCE";
 
 /// Text as an argument.
 pub fn quote(text: &str) -> Result<String> {
@@ -132,9 +136,55 @@ impl Fetched {
                 let names = to.mailboxes().filter_map(|to| to.name().or(to.address()));
                 header.to = names.map(str::trim).collect::<Vec<_>>().join(", ");
             }
+            for (list, copied) in [(message.to(), false), (message.cc(), true)] {
+                let people = list.into_iter().flat_map(|list| list.mailboxes().collect::<Vec<_>>());
+                header.recipients.extend(people.filter_map(|person| {
+                    Some(Recipient {
+                        name: person.name().unwrap_or_default().trim().into(),
+                        address: person.address()?.trim().into(),
+                        copied,
+                    })
+                }));
+            }
+        }
+        if let Some(two) = head {
+            let fields = fields(two[1].bytes());
+            let field = |name: &str| fields.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str());
+            let ids = |name: &str| {
+                let ids = field(name).unwrap_or_default().split(['<', '>', ' ', '\t', ',']);
+                ids.filter(|id| id.contains('@')).collect::<Vec<_>>().join(" ")
+            };
+            header.message_id = ids("Message-ID").split(' ').next().unwrap_or_default().into();
+            header.refs = match ids("References") {
+                refs if refs.is_empty() => ids("In-Reply-To"),
+                refs => refs,
+            };
+            header.unsubscribe = field("List-Unsubscribe").unwrap_or_default().into();
+            let precedence = field("Precedence").unwrap_or_default().trim().to_ascii_lowercase();
+            header.bulk = !header.unsubscribe.is_empty() || field("List-ID").is_some() || matches!(precedence.as_str(), "bulk" | "list" | "junk");
+            header.reply_to = field("Reply-To")
+                .and_then(|reply| reply.rsplit(['<', ' ', ',']).map(|part| part.trim_end_matches('>')).find(|part| part.contains('@')))
+                .unwrap_or_default()
+                .into();
         }
         Some(header)
     }
+}
+
+/// A head's fields, each with its value on one line.
+fn fields(head: &[u8]) -> Vec<(String, String)> {
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for line in String::from_utf8_lossy(head).lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some((_, value)) = fields.last_mut() {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+        } else if let Some((name, value)) = line.split_once(':') {
+            fields.push((name.trim().into(), value.trim().into()));
+        }
+    }
+    fields
 }
 
 /// Whether a `BODYSTRUCTURE` has something attached, not only pictures within the text.
@@ -191,7 +241,12 @@ impl<S: Read + Write> Client<S> {
             if !list.is("LIST") {
                 continue;
             }
-            for (attribute, place) in [("\\All", &mut names.all), ("\\Junk", &mut names.spam), ("\\Trash", &mut names.trash)] {
+            for (attribute, place) in [
+                ("\\All", &mut names.all),
+                ("\\Junk", &mut names.spam),
+                ("\\Trash", &mut names.trash),
+                ("\\Drafts", &mut names.drafts),
+            ] {
                 if has(attribute) {
                     *place = Some(name.bytes().to_vec());
                 }
@@ -272,7 +327,7 @@ impl<S: Read + Write> Mailbox for Client<S> {
         self.go(folder)?;
         let command = format!(
             "UID FETCH {from}:{to} (UID X-GM-MSGID X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE RFC822.SIZE \
-             BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT)])"
+             BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS ({FIELDS})])"
         );
         Ok(self.fetch(&command)?.filter_map(|fetched| fetched.header()).collect())
     }
@@ -334,5 +389,31 @@ impl<S: Read + Write> Mailbox for Client<S> {
             Action::Spam => to(names.spam, "Spam")?,
         };
         self.command(&command).map(|_| ())
+    }
+
+    fn put_draft(&mut self, raw: &[u8], before: Option<(u32, u32)>) -> Result<Option<(u32, u32)>> {
+        let hidden = || ImapError::Refused("Drafts is hidden from IMAP in Gmail's settings".into());
+        let drafts = self.names()?.drafts.ok_or_else(hidden)?;
+        let copy = self.append(&format!("APPEND {} (\\Draft \\Seen)", name(&drafts)?), raw)?;
+        // Only once the new one is there.
+        if let Some(before) = before {
+            self.remove_draft(before)?;
+        }
+        Ok(copy)
+    }
+
+    fn remove_draft(&mut self, (validity, uid): (u32, u32)) -> Result<()> {
+        let Some(drafts) = self.names()?.drafts else {
+            return Ok(());
+        };
+        self.opened = None;
+        let answers = self.command(&format!("SELECT {}", name(&drafts)?))?;
+        // Renumbered since: that number is another's now.
+        let same = answers.iter().any(|answer| String::from_utf8_lossy(answer).contains(&format!("[UIDVALIDITY {validity}]")));
+        if same {
+            self.command(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"))?;
+            self.command(&format!("UID EXPUNGE {uid}"))?;
+        }
+        Ok(())
     }
 }

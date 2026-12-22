@@ -83,6 +83,7 @@ const LIST: (&str, &str) = (
     "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
      * LIST (\\All \\HasNoChildren) \"/\" \"[Gmail]/Tous les messages\"\r\n\
      * LIST (\\HasNoChildren \\Junk) \"/\" \"[Gmail]/Spam\"\r\n\
+     * LIST (\\Drafts \\HasNoChildren) \"/\" \"[Gmail]/Brouillons\"\r\n\
      * LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Corbeille\"\r\n{tag} OK Success\r\n",
 );
 const SELECT: (&str, &str) = (
@@ -142,11 +143,11 @@ fn all_mail_hidden_is_said() {
     assert!(matches!(&error, ImapError::Refused(why) if why.contains("All Mail")), "{error:?}");
 }
 
-const FETCH: &str = "UID FETCH 41:42 (UID X-GM-MSGID X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT)])";
+const FETCH: &str = "UID FETCH 41:42 (UID X-GM-MSGID X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES REPLY-TO LIST-UNSUBSCRIBE LIST-ID PRECEDENCE)])";
 
 #[test]
 fn headers_are_read() {
-    let head = "Subject: =?UTF-8?B?2YXYsdit2KjYpw==?=\r\nFrom: \"Haddad, Lina\" <lina@example.com>\r\nTo: Me <me@example.com>, b@example.com\r\n\r\n";
+    let head = "Subject: =?UTF-8?B?2YXYsdit2KjYpw==?=\r\nFrom: \"Haddad, Lina\" <lina@example.com>\r\nTo: Me <me@example.com>, b@example.com\r\nCc: c@example.com\r\nMessage-ID: <1@x>\r\nReferences: <0@x>\r\n\t<00@x>\r\nReply-To: \"R\" <r@x.org>\r\nList-Unsubscribe: <mailto:u@x>,\r\n <https://x/u>\r\n\r\n";
     let reply = format!(
         "* 16 FETCH (X-GM-THRID 1700000000000000001 X-GM-MSGID 1700000000000000002 X-GM-LABELS (\"\\\\Inbox\" \"\\\\Drafts\" \"Clients/&BkUGMQ-\" Travel) UID 41 RFC822.SIZE 5120 INTERNALDATE \"22-Dec-2026 01:30:05 +0200\" FLAGS (\\Seen \\Flagged) BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 10 1 NIL NIL NIL)(\"APPLICATION\" \"PDF\" (\"NAME\" \"a.pdf\") NIL NIL \"BASE64\" 900 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.pdf\")) NIL) \"MIXED\" (\"BOUNDARY\" \"x\") NIL NIL) BODY[HEADER.FIELDS (FROM TO SUBJECT)] {{{}}}\r\n{head})\r\n\
          * 17 FETCH (X-GM-THRID 5 X-GM-MSGID 6 X-GM-LABELS () UID 42 RFC822.SIZE 1 INTERNALDATE \" 1-Jan-2026 00:00:00 +0000\" FLAGS () BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 0 0 NIL NIL NIL) BODY[HEADER.FIELDS (FROM TO SUBJECT)] {{2}}\r\n\r\n)\r\n{{tag}} OK Success\r\n",
@@ -169,6 +170,14 @@ fn headers_are_read() {
             starred: true,
             labels: vec!["\\Inbox".into(), "\\Draft".into(), "Clients/مر".into(), "Travel".into()],
             has_attachment: true,
+            recipients: [("Me", "me@example.com", false), ("", "b@example.com", false), ("", "c@example.com", true)]
+                .map(|(name, address, copied)| wayemail_store::Recipient { name: name.into(), address: address.into(), copied })
+                .into(),
+            message_id: "1@x".into(),
+            refs: "0@x 00@x".into(),
+            reply_to: "r@x.org".into(),
+            bulk: true,
+            unsubscribe: "<mailto:u@x>, <https://x/u>".into(),
         }
     );
     // Nothing in it at all, and it still comes.
@@ -373,4 +382,19 @@ fn idling_ends_when_told_to() {
 fn many_are_done_at_once() {
     let mut client = opened(&[("UID STORE 1:3,7,9:10 +FLAGS.SILENT (\\Seen)", "{tag} OK Success\r\n")]);
     client.apply(Folder::AllMail, &[9, 3, 1, 2, 10, 7], &Action::Read(true)).unwrap();
+}
+
+#[test]
+fn a_newer_draft_takes_the_place_of_the_one_before() {
+    let mut client = opened(&[
+        ("APPEND \"[Gmail]/Brouillons\" (\\Draft \\Seen) {5}", "+ go ahead\r\n"),
+        ("draft", "w3 OK [APPENDUID 7 12] (Success)\r\n"),
+        ("SELECT \"[Gmail]/Brouillons\"", "* OK [UIDVALIDITY 7] .\r\n{tag} OK Selected\r\n"),
+        ("UID STORE 11 +FLAGS.SILENT (\\Deleted)", "{tag} OK Success\r\n"),
+        ("UID EXPUNGE 11", "{tag} OK Success\r\n"),
+        ("SELECT \"[Gmail]/Brouillons\"", "* OK [UIDVALIDITY 8] .\r\n{tag} OK Selected\r\n"),
+    ]);
+    assert_eq!(client.put_draft(b"draft", Some((7, 11))).unwrap(), Some((7, 12)));
+    // Renumbered: nobody else's is taken away.
+    client.remove_draft((7, 12)).unwrap();
 }
