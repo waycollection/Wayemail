@@ -11,6 +11,7 @@ wayemail-auth.workspace = true
 wayemail-html.workspace = true
 wayemail-imap.workspace = true
 wayemail-store.workspace = true
+wayemail-mind.workspace = true
 wayemail-send.workspace = true
 wayemail-sync.workspace = true
 # Without waykit's own font (Onest): Wayemail uses the system's SF Pro, as Wayplorer.
@@ -25,8 +26,12 @@ ureq = "3"
 url = "2"
 # The session bus: one instance, and notifications.
 zbus = "5"
-serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 toml = "0.9"
+
+[features]
+# The model on an NVIDIA card. Needs CUDA to build.
+cuda = ["wayemail-mind/cuda"]
 
 [dev-dependencies]
 tempfile = "3"

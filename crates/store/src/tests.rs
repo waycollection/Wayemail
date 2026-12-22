@@ -528,7 +528,8 @@ fn what_is_worked_out_shows_in_the_list() {
     assert!(store.unsummarized(0, 9).unwrap().is_empty());
     store.put_body(1, b"x", "", "", "").unwrap();
     assert_eq!(store.unsummarized(0, 9).unwrap(), [1]);
-    store.set_summary(1, Some("Asks for the plan"), Some(777)).unwrap();
+    store.set_summary(1, Some("Asks for the plan")).unwrap();
+    store.set_deadline(1, Some(777)).unwrap();
     let row = &store.rows(Folder::AllMail, &[1]).unwrap()[0];
     assert_eq!((row.summary.as_str(), row.deadline, row.reason.as_str()), ("Asks for the plan", Some(777), "You often reply"));
     assert_eq!(store.top(&View::Inbox, 0).unwrap(), [1]);

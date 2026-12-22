@@ -70,7 +70,8 @@ fn store(address: &str) -> std::path::PathBuf {
             _ => "",
         };
         if !summary.is_empty() {
-            store.set_summary(at.into(), Some(summary), (at == 4).then_some(now + 3 * 86_400)).expect("demo mail");
+            store.set_summary(at.into(), Some(summary)).expect("demo mail");
+            store.set_deadline(at.into(), (at == 4).then_some(now + 3 * 86_400)).expect("demo mail");
         }
         let (priority, reason) = match at {
             1 => (0.95, "You wrote in this conversation"),

@@ -18,6 +18,7 @@ mod places;
 mod reading;
 mod settings;
 mod sidebar;
+mod summaries;
 mod thread;
 mod tip;
 mod toolbar;
@@ -29,6 +30,7 @@ use waykit::{App, QuitMode, Theme, application, prelude::*};
 fn main() {
     keep_crashes();
     keep_shaders();
+    summaries::leave_room();
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--sync-once") {
         if let Err(error) = once::run() {

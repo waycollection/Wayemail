@@ -9,6 +9,7 @@ use crate::{
     pictures::Pictures,
     places,
     settings::{self, Layout, Notify, Settings},
+    summaries::{self, News, Summaries},
     thread::{self, Verb},
 };
 use std::{
@@ -138,6 +139,8 @@ pub struct Mail {
     pub stage: Stage,
     pub client: Option<ClientFile>,
     pub bus: Option<Bus>,
+    pub summaries: Option<Summaries>,
+    pub summing: summaries::State,
     pub held: Vec<Held>,
     /// The mail kept here couldn't be read, the last time it was tried.
     pub unreadable: Option<SharedString>,
@@ -230,6 +233,8 @@ impl Mail {
             stage: Stage::SignedOut { why: None },
             client: None,
             bus: None,
+            summaries: None,
+            summing: summaries::State::Off,
             held: Vec::new(),
             unreadable: None,
             scope: Scope::One(0),
@@ -360,7 +365,21 @@ impl Mail {
         } else {
             self.stage = Stage::Mail;
             self.unreadable = why;
+            self.sum_up();
             self.read(cx);
+        }
+    }
+
+    /// Starts the model on the mail that's here, or stops it, as the settings say.
+    pub fn sum_up(&mut self) {
+        let files: Vec<PathBuf> = self.held.iter().filter(|held| held.worker.is_some()).filter_map(|held| places::mail(&held.address).ok()).collect();
+        if !self.settings.ai || files.is_empty() {
+            self.summaries = None;
+            self.summing = summaries::State::Off;
+        } else if let Some(summaries) = &self.summaries {
+            summaries.set_accounts(files);
+        } else {
+            self.summaries = Some(Summaries::start(files));
         }
     }
 
@@ -450,6 +469,7 @@ impl Mail {
                 self.held.push(held);
                 self.forget_selection();
                 self.scope_at_first();
+                self.sum_up();
             }
             Err(error) => {
                 self.unreadable = Some(error.into());
@@ -475,6 +495,7 @@ impl Mail {
         self.settings.accounts.retain(|account| account.address != address);
         self.save_settings(cx);
         self.undo.clear();
+        self.sum_up();
         self.forget_selection();
         self.scope_at_first();
         if self.held.is_empty() {
@@ -519,6 +540,16 @@ impl Mail {
     /// Hears what the syncs have to say.
     fn listen(&mut self, cx: &mut Context<Self>) {
         let (mut changed, mut heard) = (false, false);
+        let news: Vec<News> = self.summaries.iter().flat_map(|summaries| summaries.news.try_iter()).collect();
+        for news in news {
+            match news {
+                News::Changed => changed = true,
+                News::State(state) => {
+                    self.summing = state;
+                    heard = true;
+                }
+            }
+        }
         for at in 0..self.held.len() {
             let before = self.held[at].health.clone();
             for event in self.held[at].listen() {
@@ -552,6 +583,9 @@ impl Mail {
             heard |= self.held[at].health != before;
         }
         if changed {
+            if let Some(summaries) = &self.summaries {
+                summaries.look();
+            }
             if let Some(bus) = &self.bus {
                 // Read on a phone meanwhile, or gone: nothing to tell of any more.
                 bus.forget(|about| {

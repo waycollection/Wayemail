@@ -149,18 +149,32 @@ impl Store {
             .collect()
     }
 
-    pub fn set_summary(&mut self, msgid: u64, summary: Option<&str>, deadline: Option<i64>) -> Result<()> {
+    pub fn set_summary(&mut self, msgid: u64, summary: Option<&str>) -> Result<()> {
         self.db.execute(
-            "UPDATE messages SET summary = ?2, summarized = ?3, deadline = ?4 WHERE msgid = ?1",
-            params![id(msgid), summary.unwrap_or_default(), if summary.is_some() { 1 } else { 2 }, deadline],
+            "UPDATE messages SET summary = ?2, summarized = ?3 WHERE msgid = ?1",
+            params![id(msgid), summary.unwrap_or_default(), if summary.is_some() { 1 } else { 2 }],
         )?;
+        Ok(())
+    }
+
+    /// By when something's wanted, if a message says so.
+    pub fn set_deadline(&mut self, msgid: u64, deadline: Option<i64>) -> Result<()> {
+        self.db.execute("UPDATE messages SET deadline = ?2 WHERE msgid = ?1", params![id(msgid), deadline])?;
         Ok(())
     }
 
     /// Forgets every summary, for another model to make them.
     pub fn forget_summaries(&mut self) -> Result<()> {
-        self.db.execute("UPDATE messages SET summary = '', summarized = 0, deadline = NULL", [])?;
+        self.db.execute("UPDATE messages SET summary = '', summarized = 0", [])?;
         Ok(())
+    }
+
+    /// A message's date, and whether it was sent to many.
+    pub fn sent_at(&self, msgid: u64) -> Result<Option<(i64, bool)>> {
+        self.db
+            .prepare_cached("SELECT date, bulk FROM messages WHERE msgid = ?1")?
+            .query_row([id(msgid)], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
     }
 
     /// A message's sender, subject and date.

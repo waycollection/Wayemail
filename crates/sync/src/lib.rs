@@ -1,11 +1,13 @@
 //! Keeps the mail on this computer the same as Gmail's: one thread for each account.
 
+mod deadline;
 mod outbox;
 mod pass;
 mod sorting;
 mod text;
 mod worker;
 
+pub use deadline::deadline;
 pub use pass::{bodies, pass};
 pub use sorting::{IMPORTANT, sort};
 pub use text::{Readable, readable, snippet};

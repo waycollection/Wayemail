@@ -1,0 +1,17 @@
+[package]
+name = "wayemail-mind"
+description = "One line about a message, by a small model on this computer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# On an NVIDIA card. Needs CUDA to build.
+cuda = ["candle-core/cuda", "candle-transformers/cuda"]
+
+[dependencies]
+candle-core = "0.11"
+candle-transformers = "0.11"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+ureq = "3"

@@ -253,12 +253,24 @@ fn names(read: &crate::Readable) -> String {
     read.attachments.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" ")
 }
 
+/// Keeps by when a message wants something. What's sent to many always ends soon: that's not one.
+fn note_deadline(store: &mut Store, msgid: u64, text: &str) -> Result<(), SyncError> {
+    if let Some((sent, false)) = store.sent_at(msgid)?
+        // On the day after its last hour, clocks everywhere agree that it's over.
+        && let Some(deadline) = crate::deadline(text, sent, 0)
+    {
+        store.set_deadline(msgid, Some(deadline))?;
+    }
+    Ok(())
+}
+
 /// Has some of the mail that's here and can't be searched yet be so. Says whether there's more.
 pub fn index(store: &mut Store, limit: u32) -> Result<bool, SyncError> {
     let missing = store.unindexed(limit)?;
     for msgid in &missing {
         let read = store.body(*msgid)?.map(|raw| readable(&raw)).unwrap_or_default();
         store.index(*msgid, &read.text, &names(&read))?;
+        note_deadline(store, *msgid, &read.text)?;
     }
     Ok(missing.len() == limit as usize)
 }
@@ -271,6 +283,7 @@ fn fetch(mailbox: &mut dyn Mailbox, store: &mut Store, msgid: u64) -> Result<(),
         Ok(Some(raw)) => {
             let read = readable(&raw);
             store.put_body(msgid, &raw, &snippet(&read.text), &read.text, &names(&read))?;
+            note_deadline(store, msgid, &read.text)?;
         }
         // Gone, or broken: noted, or it'd be asked for again and again.
         Ok(None) | Err(ImapError::Refused(_)) => store.no_body(msgid)?,

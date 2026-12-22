@@ -52,7 +52,7 @@ impl Mail {
         let heading = |text: &'static str| {
             div().pt_2().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(secondary).child(text)
         };
-        let note = |text: &'static str| div().text_size(px(12.)).text_color(secondary).child(text);
+        let note = |text: SharedString| div().text_size(px(12.)).text_color(secondary).child(text);
         let switch = |id: &'static str, text: &'static str, on: bool, set: fn(&mut Self, bool)| {
             let this = this.clone();
             div()
@@ -123,9 +123,24 @@ impl Mail {
             .child(heading("Reading"))
             .child("Pictures from the internet")
             .child(pictures)
-            .child(note("Loading a picture tells its sender that you opened the message."))
+            .child(note("Loading a picture tells its sender that you opened the message.".into()))
             .child(switch("plain", "Plain text first", self.settings.plain, |mail, on| mail.settings.plain = on))
             .child(switch("darken", "Darken light messages", self.settings.darken, |mail, on| mail.settings.darken = on))
+            .child(heading("Sorting"))
+            .child(switch("sorting", "What matters most first", self.settings.sorting, |mail, on| mail.settings.sorting = on))
+            .child(switch("ai", "One-line summaries", self.settings.ai, |mail, on| {
+                mail.settings.ai = on;
+                mail.sum_up();
+            }))
+            .child(note(self.about_summaries()))
+            .when(!self.settings.ai && crate::summaries::size().1, |this| {
+                this.child(div().flex().child(Button::new("remove-model", "Delete the model").size(ButtonSize::Small).on_click(cx.listener(
+                    |_, _, _, cx| {
+                        crate::summaries::remove();
+                        cx.notify();
+                    },
+                ))))
+            })
             .child(heading("Sending"))
             .child("Time to undo a sent message")
             .child(delay)
@@ -139,6 +154,19 @@ impl Mail {
                 ),
             )
             .into_any_element()
+    }
+
+    fn about_summaries(&self) -> SharedString {
+        use crate::summaries::State;
+        let (size, here) = crate::summaries::size();
+        let size = size / 1_000_000;
+        match &self.summing {
+            State::Getting { done, .. } => format!("Downloading the model: {} of {size} MB", done / 1_000_000).into(),
+            State::Failed(why) => why.clone().into(),
+            State::Ready => "Written on this computer by Qwen3 0.6B (Apache 2.0). Your mail goes nowhere for it.".into(),
+            State::Off if here => "By a small model on this computer. Your mail goes nowhere for it.".into(),
+            State::Off => format!("By a small model on this computer: Qwen3 0.6B (Apache 2.0), a {size} MB download from Hugging Face. Your mail goes nowhere for it.").into(),
+        }
     }
 
     /// An account: its name, and once clicked, what can be set of it.
