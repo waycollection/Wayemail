@@ -301,6 +301,34 @@ fn hostile_pages_end() {
     assert!(began.elapsed() < std::time::Duration::from_secs(20), "{:?}", began.elapsed());
 }
 
+/// Each made to take one part of it down. In a time a person would wait.
+#[test]
+fn hostile_styles_end() {
+    let styled = |css: &str, body: &str| format!("<style>{css}</style>{body}");
+    let nested = |deep: usize| format!("{}<p>x</p>{}", "<div>".repeat(deep), "</div>".repeat(deep));
+    let queries = |names: &str| format!("@media {} {{", vec![names; 300].join(","));
+    let cases = [
+        ("a letter in an address", "<p style=\"background:url(é\">x</p>".to_owned()),
+        ("a letter after a condition", styled("a[b]é{} é[é]é{} .é#é:é{}", "x")),
+        ("many ways to match", styled(".x div div div div div div div div p{color:red}", &nested(200))),
+        ("many ways to match, mixed", styled(".x div > div div > div div ~ div div + div div p{color:red}", &nested(200))),
+        ("conditions in conditions", styled(&(queries("(min-width:1px)").repeat(4) + "p{color:red}}}}}"), "<p>x</p>")),
+        ("very deep", "<div>".repeat(300_000) + "x"),
+        ("looks that multiply", (0..2000).map(|at| format!("<b a={at}>")).collect::<String>() + &"<p>x".repeat(20_000)),
+        ("very many rules", styled(&"p.a b{color:red}".repeat(100_000), &"<p class=a><b>x</b></p>".repeat(3000))),
+        ("a very long selector", styled(&("a>".repeat(200_000) + "a{color:red}"), "<a>x</a>")),
+    ];
+    for (what, html) in cases {
+        let (done, ended) = std::sync::mpsc::channel();
+        let began = std::time::Instant::now();
+        std::thread::spawn(move || {
+            page(&html, 300.);
+            done.send(()).ok();
+        });
+        assert!(ended.recv_timeout(std::time::Duration::from_secs(12)).is_ok(), "{what}, after {:?}", began.elapsed());
+    }
+}
+
 #[test]
 fn quoting_keeps_looks_and_drops_what_runs() {
     let html = "<html><head><style>p{color:red}</style><script>x()</script></head><body onload=x()><p class=a onclick='x()'>1 &lt; 2 <a href=' JavaScript:x()'>b</a><br><img src=c alt='\"'></p></body></html>";

@@ -123,8 +123,16 @@ pub fn declarations(text: &str) -> Vec<Declaration> {
         .collect()
 }
 
+/// Of one stylesheet, in bytes, and of rules in it: many times what real mail has.
+const MOST: usize = 1 << 20;
+const MOST_RULES: usize = 20_000;
+
+/// How many conditions `@media` may give to choose from, and how long a selector may be.
+const MOST_CHOICES: usize = 64;
+const LONGEST: usize = 1000;
+
 pub fn rules(text: &str) -> Vec<Rule> {
-    let text = without_comments(text);
+    let text = without_comments(&text[..text.floor_char_boundary(MOST)]);
     let mut rules = Vec::new();
     read_rules(&text, None, &mut rules, 0);
     rules
@@ -153,7 +161,7 @@ fn block_end(text: &str) -> usize {
 
 fn read_rules(text: &str, media: Option<&Vec<Vec<Condition>>>, rules: &mut Vec<Rule>, depth: usize) {
     let mut rest = text;
-    while let Some(open) = rest.find('{') {
+    while let Some(open) = rest.find('{').filter(|_| rules.len() < MOST_RULES) {
         // `@import ...;` has no block.
         let head = rest[..open].rsplit(';').next().unwrap_or_default().trim();
         let inner = &rest[open + 1..];
@@ -168,6 +176,7 @@ fn read_rules(text: &str, media: Option<&Vec<Vec<Condition>>>, rules: &mut Vec<R
                 Some(outer) => outer
                     .iter()
                     .flat_map(|one| query.iter().map(move |other| [one.as_slice(), other.as_slice()].concat()))
+                    .take(MOST_CHOICES)
                     .collect(),
             };
             if depth < 4 {
@@ -187,7 +196,7 @@ fn read_rules(text: &str, media: Option<&Vec<Vec<Condition>>>, rules: &mut Vec<R
 
 fn conditions(query: &str) -> Vec<Vec<Condition>> {
     // `screen and(max-width:600px)` is written as well.
-    split(&query.to_ascii_lowercase().replace('(', " (").replace(')', ") "), |letter| letter == ',').into_iter().map(all_of).collect()
+    split(&query.to_ascii_lowercase().replace('(', " (").replace(')', ") "), |letter| letter == ',').into_iter().take(MOST_CHOICES).map(all_of).collect()
 }
 
 fn all_of(query: &str) -> Vec<Condition> {
@@ -222,7 +231,7 @@ fn all_of(query: &str) -> Vec<Condition> {
 /// Reads a selector. Nothing if it has something that isn't known, such as `:hover`.
 fn selector(text: &str) -> Option<Selector> {
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() || text.len() > LONGEST {
         return None;
     }
     let mut parts: Vec<(Relation, Compound)> = Vec::new();
@@ -272,7 +281,7 @@ fn read_compound(text: &str) -> Option<Compound> {
         rest = &rest[end..];
     }
     while let Some(kind) = rest.chars().next() {
-        rest = &rest[1..];
+        rest = &rest[kind.len_utf8()..];
         if kind == '[' {
             let end = rest.find(']')?;
             let inner = &rest[..end];

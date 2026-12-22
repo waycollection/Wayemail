@@ -9,10 +9,17 @@ use std::{
     borrow::Cow,
     cell::{Ref, RefCell},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 /// Deeper than any real message. What's further in is left out, rather than overflow the stack.
 const DEEPEST: usize = 220;
+
+/// How many elements and texts a page may have, and how long reading it may take. The longest
+/// newsletters have some thousands, read in milliseconds.
+const MOST: usize = 100_000;
+const LONGEST: Duration = Duration::from_secs(2);
+const PIECE: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub enum Node {
@@ -60,7 +67,15 @@ const NEVER: [&str; 27] = [
 ];
 
 pub fn parse(html: &str) -> Document {
-    let sink = html5ever::parse_document(Sink::default(), Default::default()).one(html);
+    let mut parser = html5ever::parse_document(Sink::default(), Default::default());
+    let (mut rest, began) = (html, Instant::now());
+    // A piece at a time: a page made to grow, or to take ever longer, ends where that's seen.
+    while !rest.is_empty() && parser.tokenizer.sink.sink.nodes.borrow().len() < MOST && began.elapsed() < LONGEST {
+        let (piece, after) = rest.split_at(rest.floor_char_boundary(PIECE));
+        parser.process(piece.into());
+        rest = after;
+    }
+    let sink = parser.finish();
     let nodes = sink.nodes.into_inner();
     let mut styles = Vec::new();
     for node in &nodes {

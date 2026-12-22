@@ -6,7 +6,7 @@ use crate::{
     dom::Node,
     value::{Color, Length, Scale, color, length},
 };
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
@@ -288,41 +288,64 @@ impl Path<'_> {
         Some(Path { node: &self.siblings[place], parent: self.parent, place, siblings: self.siblings })
     }
 
-    fn matches(&self, parts: &[(Relation, Compound)]) -> bool {
+    /// `steps` is how much looking is left for the whole page.
+    fn matches(&self, parts: &[(Relation, Compound)], steps: &Cell<u32>) -> Match {
         let Some(((_, part), rest)) = parts.split_first() else {
-            return true;
+            return Match::Yes;
         };
+        if steps.get() == 0 {
+            return Match::Never;
+        }
+        steps.set(steps.get() - 1);
         if !self.is(part) {
-            return false;
+            return Match::No;
         }
         let Some((relation, _)) = rest.first() else {
-            return true;
+            return Match::Yes;
         };
         match relation {
-            Relation::Parent => self.parent.is_some_and(|parent| parent.matches(rest)),
+            // Further out may still do, for whoever looks among what's around.
+            Relation::Parent => self.parent.map_or(Match::Never, |parent| parent.matches(rest, steps)),
             Relation::Ancestor | Relation::Same => {
                 let mut around = self.parent;
                 while let Some(path) = around {
-                    if path.matches(rest) {
-                        return true;
+                    match path.matches(rest, steps) {
+                        Match::No => around = path.parent,
+                        // What isn't around this isn't around anything further out either.
+                        known => return known,
                     }
-                    around = path.parent;
                 }
-                false
+                Match::Never
             }
-            Relation::Previous => self.before().is_some_and(|before| before.matches(rest)),
+            Relation::Previous => self.before().map_or(Match::No, |before| before.matches(rest, steps)),
             Relation::Earlier => {
                 let mut before = self.before();
                 while let Some(path) = before {
-                    if path.matches(rest) {
-                        return true;
+                    match path.matches(rest, steps) {
+                        Match::No => before = path.before(),
+                        known => return known,
                     }
-                    before = path.before();
                 }
-                false
+                Match::No
             }
         }
     }
+}
+
+enum Match {
+    Yes,
+    No,
+    /// Nor would anything further out.
+    Never,
+}
+
+/// Looks at elements for a whole page's rules. Real mail needs a few hundred thousand at most.
+const STEPS: u32 = 20_000_000;
+
+/// The rules that hold on a page of some width.
+pub struct Holding<'a> {
+    rules: Vec<&'a Rule>,
+    steps: Cell<u32>,
 }
 
 /// The page's stylesheets, and what decides which of their rules hold.
@@ -343,31 +366,29 @@ impl Sheets {
     }
 
     /// The rules that hold on a page this wide.
-    pub fn holding(&self, width: f32, dark: bool) -> Vec<&Rule> {
+    pub fn holding(&self, width: f32, dark: bool) -> Holding<'_> {
         let holds = |condition: &Condition| match condition {
             Condition::MinWidth(least) => width >= *least,
             Condition::MaxWidth(most) => width <= *most,
             Condition::Dark(wanted) => *wanted == dark,
             Condition::Never => false,
         };
-        self.rules
-            .iter()
-            .filter(|rule| rule.media.as_ref().is_none_or(|any| any.iter().any(|all| all.iter().all(holds))))
-            .collect()
+        let rules = self.rules.iter().filter(|rule| rule.media.as_ref().is_none_or(|any| any.iter().any(|all| all.iter().all(holds))));
+        Holding { rules: rules.collect(), steps: Cell::new(STEPS) }
     }
 }
 
 /// Works out an element's style from the one around it.
-pub fn style(path: &Path<'_>, around: &Style, rules: &[&Rule], scale: f32) -> Style {
+pub fn style(path: &Path<'_>, around: &Style, rules: &Holding<'_>, scale: f32) -> Style {
     let mut style = around.inherited();
     first(path, around, &mut style, scale);
     // The page's own, the least particular first.
     let mut found: Vec<((usize, usize, usize), usize, &Declaration)> = Vec::new();
-    for (order, rule) in rules.iter().enumerate() {
+    for (order, rule) in rules.rules.iter().enumerate() {
         let weight = rule
             .selectors
             .iter()
-            .filter(|selector| path.matches(&selector.parts))
+            .filter(|selector| matches!(path.matches(&selector.parts, &rules.steps), Match::Yes))
             .map(|selector| selector.weight())
             .max();
         if let Some(weight) = weight {
@@ -727,6 +748,10 @@ fn address(text: &str) -> Option<String> {
     let rest = &text[at + 4..];
     let end = rest.rfind(')').filter(|_| !rest.starts_with(['"', '\''])).or_else(|| {
         let quote = rest.chars().next()?;
+        // Without its quotes' end it isn't one.
+        if !matches!(quote, '"' | '\'') {
+            return None;
+        }
         Some(rest[1..].find(quote)? + 2)
     })?;
     let inner = rest[..end].split(')').next().filter(|_| !rest.starts_with(['"', '\''])).unwrap_or(&rest[..end]);

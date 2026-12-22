@@ -3,8 +3,7 @@
 
 use crate::{
     dom::Node,
-    style::{Case, Display, Float, Font, ListMark, Path, Style, Vertical, style},
-    css::Rule,
+    style::{Holding, Case, Display, Float, Font, ListMark, Path, Style, Vertical, style},
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -45,7 +44,7 @@ pub struct Look {
 }
 
 pub struct Builder<'a> {
-    pub rules: Vec<&'a Rule>,
+    pub rules: Holding<'a>,
     pub page: f32,
     pub links: Vec<String>,
 }
