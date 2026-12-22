@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 wayemail-auth.workspace = true
 wayemail-imap.workspace = true
+wayemail-send.workspace = true
 wayemail-store.workspace = true
 mail-parser = "1"
 

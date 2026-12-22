@@ -6465,6 +6465,7 @@ dependencies = [
  "tempfile",
  "wayemail-auth",
  "wayemail-imap",
+ "wayemail-send",
  "wayemail-store",
 ]
 

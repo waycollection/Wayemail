@@ -1,5 +1,5 @@
 use super::*;
-use crate::{pass::attend, worker::{backoff, run}};
+use crate::{outbox::{self, Post}, pass::attend, worker::{backoff, run}};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -9,7 +9,8 @@ use std::{
     time::Duration,
 };
 use wayemail_imap::{Changed, Mailbox, Selected};
-use wayemail_store::{Action, Folder, Header, Sort, Store, View};
+use wayemail_send::{Composed, Person, SendError};
+use wayemail_store::{Outgoing, Action, Folder, Header, Sort, Store, View};
 
 // ---- The text of messages
 
@@ -97,6 +98,7 @@ struct Gmail {
     /// Spam's and Trash's.
     spam: BTreeMap<u32, (Header, u64)>,
     trash: BTreeMap<u32, (Header, u64)>,
+    drafts: BTreeMap<u32, String>,
     uidvalidity: u32,
     uidnext: u32,
     modseq: u64,
@@ -251,6 +253,32 @@ impl Mailbox for Gmail {
         }
         }
         Ok(())
+    }
+
+    fn put_draft(&mut self, raw: &[u8], before: Option<(u32, u32)>) -> wayemail_imap::Result<Option<(u32, u32)>> {
+        self.call()?;
+        if let Some((_, before)) = before {
+            self.drafts.remove(&before);
+        }
+        let uid = self.uidnext;
+        self.uidnext += 1;
+        self.drafts.insert(uid, String::from_utf8_lossy(raw).into_owned());
+        Ok(Some((1, uid)))
+    }
+
+    fn remove_draft(&mut self, (_, uid): (u32, u32)) -> wayemail_imap::Result<()> {
+        self.call()?;
+        self.drafts.remove(&uid);
+        Ok(())
+    }
+}
+
+/// Sends nothing.
+struct Nobody;
+
+impl Post for Nobody {
+    fn send(&mut self, _: &Outgoing) -> Result<(), SendError> {
+        Err(SendError::Later("offline".into()))
     }
 }
 
@@ -420,7 +448,7 @@ fn offline_actions_are_sent_later_in_order() {
 fn new_uidvalidity_keeps_bodies_and_actions() {
     let (mut gmail, (_folder, mut store)) = (Gmail::with(3), store());
     sync(&mut gmail, &mut store).unwrap();
-    store.put_body(2, b"kept", "kept").unwrap();
+    store.put_body(2, b"kept", "kept", "", "").unwrap();
     store.act(&[(2, Action::Star(true))], 0).unwrap();
     // Google numbers what's left again, 1 is gone.
     let mail = std::mem::take(&mut gmail.mail);
@@ -470,7 +498,7 @@ fn deleted_mail_is_in_the_trash_and_can_come_back() {
         }
     };
     everything(&mut gmail, &mut store);
-    store.put_body(2, b"kept", "").unwrap();
+    store.put_body(2, b"kept", "", "", "").unwrap();
     store.act(&[(2, Action::Delete)], 0).unwrap();
     everything(&mut gmail, &mut store);
     assert_eq!((all(&store, &View::Trash), all(&store, &View::AllMail)), (vec![2], vec![3, 1]));
@@ -539,7 +567,7 @@ fn what_can_be_undone_waits() {
         std::thread::sleep(Duration::from_millis(3500));
         commands.send(Command::Stop).ok();
     });
-    run(&mut connect, &mut store, &orders, &AtomicBool::new(true), &|_| {
+    run(&mut connect, &mut Nobody, "me@gmail.com", &mut store, &orders, &AtomicBool::new(true), &|_| {
         if began.elapsed() < Duration::from_millis(900)
             && let Ok(gmail) = watching.try_borrow()
         {
@@ -547,6 +575,73 @@ fn what_can_be_undone_waits() {
         }
     });
     assert_eq!(watching.borrow().applied, [(1, Action::Archive)]);
+}
+
+// ---- Sending
+
+struct Posted(Vec<i64>, Result<(), SendError>);
+
+impl Post for Posted {
+    fn send(&mut self, message: &Outgoing) -> Result<(), SendError> {
+        self.0.push(message.id);
+        self.1.clone()
+    }
+}
+
+#[test]
+fn messages_are_sent_once_and_when_due() {
+    let (_folder, mut store) = store();
+    let later = store.send(b"later", "me@x.y", &["a@x.y".into()], now() + 100, "").unwrap();
+    let first = store.send(b"now", "me@x.y", &["a@x.y".into()], now(), "").unwrap();
+    let mut post = Posted(vec![], Ok(()));
+    let events = RefCell::new(Vec::new());
+    for _ in 0..2 {
+        outbox::send(&mut post, &mut store, &|event| events.borrow_mut().push(event)).unwrap();
+    }
+    assert_eq!(post.0, [first]);
+    assert_eq!(events.into_inner(), [Event::Sent]);
+    assert_eq!(store.take_outgoing(later).unwrap().as_deref(), Some(""));
+}
+
+#[test]
+fn what_cant_be_sent_waits_and_is_told_of() {
+    let (_folder, mut store) = store();
+    let message = store.send(b"x", "me@x.y", &["a@x.y".into()], 0, "written").unwrap();
+    let events = RefCell::new(Vec::new());
+    let tell = |event| events.borrow_mut().push(event);
+    // Offline: tried again soon, and nobody's bothered with it.
+    outbox::send(&mut Posted(vec![], Err(SendError::Later("busy".into()))), &mut store, &tell).unwrap();
+    assert!(events.borrow().is_empty() && store.outgoing(now()).unwrap().is_empty());
+    assert!(store.next_outgoing(now()).unwrap().unwrap() <= now() + 60);
+    store.delay_outgoing(message, "", 0).unwrap();
+    outbox::send(&mut Posted(vec![], Err(SendError::Never("no such user".into()))), &mut store, &tell).unwrap();
+    assert_eq!(events.into_inner(), [Event::NotSent { id: message, why: "no such user".into() }]);
+    // Not tried again by itself, and still there to be mended.
+    assert!(store.outgoing(now() + 86_400 * 365).unwrap().is_empty());
+    assert_eq!(store.take_outgoing(message).unwrap().as_deref(), Some("written"));
+}
+
+#[test]
+fn drafts_have_one_copy_at_gmail() {
+    let (_folder, mut store) = store();
+    let mut gmail = Gmail::with(0);
+    let draft = |subject: &str| Composed {
+        from: Person { name: String::new(), address: "me@x.y".into() },
+        subject: subject.into(),
+        message_id: "1@x.y".into(),
+        ..Default::default()
+    };
+    let id = store.put_draft(None, &draft("one").to_content(), now() - 60).unwrap();
+    outbox::drafts(&mut gmail, &mut store, &|_| ()).unwrap();
+    store.put_draft(Some(id), &draft("two").to_content(), now() - 30).unwrap();
+    outbox::drafts(&mut gmail, &mut store, &|_| ()).unwrap();
+    outbox::drafts(&mut gmail, &mut store, &|_| ()).unwrap();
+    assert_eq!(gmail.drafts.len(), 1);
+    assert!(gmail.drafts.values().next().unwrap().contains("Subject: two"));
+    // Still being typed: not yet.
+    store.put_draft(Some(id), &draft("three").to_content(), now()).unwrap();
+    outbox::drafts(&mut gmail, &mut store, &|_| ()).unwrap();
+    assert!(gmail.drafts.values().next().unwrap().contains("Subject: two"));
 }
 
 // ---- What Google won't give or do
@@ -651,6 +746,12 @@ impl Mailbox for Shared {
     fn apply(&mut self, folder: Folder, uids: &[u32], action: &Action) -> wayemail_imap::Result<()> {
         self.0.borrow_mut().apply(folder, uids, action)
     }
+    fn put_draft(&mut self, raw: &[u8], before: Option<(u32, u32)>) -> wayemail_imap::Result<Option<(u32, u32)>> {
+        self.0.borrow_mut().put_draft(raw, before)
+    }
+    fn remove_draft(&mut self, copy: (u32, u32)) -> wayemail_imap::Result<()> {
+        self.0.borrow_mut().remove_draft(copy)
+    }
 }
 
 #[test]
@@ -670,7 +771,7 @@ fn revoked_asks_to_sign_in_and_stops() {
         *tries.borrow_mut() += 1;
         Err(SyncError::SignInAgain)
     };
-    run(&mut connect, &mut store, &orders, &AtomicBool::new(false), &|event| events.borrow_mut().push(event));
+    run(&mut connect, &mut Nobody, "me@gmail.com", &mut store, &orders, &AtomicBool::new(false), &|event| events.borrow_mut().push(event));
     assert_eq!(*tries.borrow(), 1);
     assert_eq!(events.into_inner(), [Event::SignInAgain]);
 }
@@ -694,7 +795,7 @@ fn comes_back_after_being_offline() {
         Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>)
     };
     let began = std::time::Instant::now();
-    run(&mut connect, &mut store, &orders, &AtomicBool::new(false), &|event| {
+    run(&mut connect, &mut Nobody, "me@gmail.com", &mut store, &orders, &AtomicBool::new(false), &|event| {
         // Stops once the bodies are here.
         if event == Event::Changed && gmail.try_borrow().is_ok_and(|gmail| gmail.bodies_asked.len() == 3) {
             commands.send(Command::Stop).ok();
@@ -714,7 +815,7 @@ fn without_a_keyring_it_stops_asking() {
     let (_folder, mut store) = store();
     let (_commands, orders) = mpsc::channel();
     let events = RefCell::new(Vec::new());
-    run(&mut || Err(SyncError::NoKeyring), &mut store, &orders, &AtomicBool::new(false), &|event| events.borrow_mut().push(event));
+    run(&mut || Err(SyncError::NoKeyring), &mut Nobody, "me@gmail.com", &mut store, &orders, &AtomicBool::new(false), &|event| events.borrow_mut().push(event));
     assert_eq!(events.into_inner(), [Event::NoKeyring]);
 }
 
@@ -736,7 +837,7 @@ fn waits_grow_when_only_bodies_fail() {
         gmail.borrow_mut().calls_left = Some(if tries.borrow().len() == 1 { 6 } else { 3 });
         Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>)
     };
-    run(&mut connect, &mut store, &orders, &AtomicBool::new(false), &|_| ());
+    run(&mut connect, &mut Nobody, "me@gmail.com", &mut store, &orders, &AtomicBool::new(false), &|_| ());
     let tries = tries.into_inner();
     assert!(tries[2] - tries[1] >= Duration::from_secs(2), "{:?}", tries[2] - tries[1]);
 }
@@ -748,5 +849,5 @@ fn ends_when_nobody_can_ask() {
     let gmail = Rc::new(RefCell::new(Gmail::with(0)));
     let (commands, orders) = mpsc::channel();
     drop(commands);
-    run(&mut || Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>), &mut store, &orders, &AtomicBool::new(false), &|_| ());
+    run(&mut || Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>), &mut Nobody, "me@gmail.com", &mut store, &orders, &AtomicBool::new(false), &|_| ());
 }

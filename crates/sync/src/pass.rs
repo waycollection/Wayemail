@@ -248,12 +248,30 @@ pub fn bodies(
     Ok(missing.len() == limit as usize)
 }
 
+/// What a message's attachments are called, to be searched.
+fn names(read: &crate::Readable) -> String {
+    read.attachments.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// Has some of the mail that's here and can't be searched yet be so. Says whether there's more.
+pub fn index(store: &mut Store, limit: u32) -> Result<bool, SyncError> {
+    let missing = store.unindexed(limit)?;
+    for msgid in &missing {
+        let read = store.body(*msgid)?.map(|raw| readable(&raw)).unwrap_or_default();
+        store.index(*msgid, &read.text, &names(&read))?;
+    }
+    Ok(missing.len() == limit as usize)
+}
+
 fn fetch(mailbox: &mut dyn Mailbox, store: &mut Store, msgid: u64) -> Result<(), SyncError> {
     let Some((folder, uid)) = store.place_of(msgid)? else {
         return Ok(());
     };
     match mailbox.body(folder, uid) {
-        Ok(Some(raw)) => store.put_body(msgid, &raw, &snippet(&readable(&raw).text))?,
+        Ok(Some(raw)) => {
+            let read = readable(&raw);
+            store.put_body(msgid, &raw, &snippet(&read.text), &read.text, &names(&read))?;
+        }
         // Gone, or broken: noted, or it'd be asked for again and again.
         Ok(None) | Err(ImapError::Refused(_)) => store.no_body(msgid)?,
         Err(error) => return Err(error.into()),

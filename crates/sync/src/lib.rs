@@ -1,10 +1,13 @@
 //! Keeps the mail on this computer the same as Gmail's: one thread for each account.
 
+mod outbox;
 mod pass;
+mod sorting;
 mod text;
 mod worker;
 
 pub use pass::{bodies, pass};
+pub use sorting::{IMPORTANT, sort};
 pub use text::{Readable, readable, snippet};
 pub use worker::{Command, Worker, connect, start};
 
@@ -32,6 +35,10 @@ pub enum Event {
     NoKeyring,
     /// Google wouldn't do something, and it was undone here.
     ActionRefused { msgid: u64, why: String },
+    /// A message was sent.
+    Sent,
+    /// A message can't be sent as it is, and waits to be seen to.
+    NotSent { id: i64, why: String },
     /// Something the user has to see to.
     Problem(String),
 }

@@ -1,6 +1,6 @@
 //! The thread that keeps one account in sync.
 
-use crate::{Event, SyncError, bodies, now, pass, pass::attend};
+use crate::{Event, SyncError, bodies, now, outbox, pass, pass::{attend, index}, sort};
 use std::{
     path::PathBuf,
     sync::{
@@ -82,8 +82,10 @@ pub fn start(client: ClientFile, account: Account, database: PathBuf) -> Worker 
             }
             teller.send(event).ok();
         };
+        let me = account.address.clone();
+        let mut post = outbox::Gmail(Session::new(client.clone(), account.clone()));
         let mut session = Session::new(client, account);
-        run(&mut || Ok(Box::new(session.connect()?)), &mut store, &orders, &told, &tell);
+        run(&mut || Ok(Box::new(session.connect()?)), &mut post, &me, &mut store, &orders, &told, &tell);
     });
     Worker { commands, events, stop }
 }
@@ -141,9 +143,9 @@ pub fn connect(client: ClientFile, account: Account) -> Result<Client<TlsStream>
 }
 
 /// Signs in to Gmail, with a token as fresh as it needs to be.
-struct Session {
+pub(crate) struct Session {
     client: ClientFile,
-    account: Account,
+    pub account: Account,
     lasting: Option<RefreshToken>,
     token: Option<AccessToken>,
 }
@@ -173,6 +175,14 @@ impl Session {
         let mut client = wayemail_imap::connect()?;
         client.authenticate(&self.account.address, token)?;
         Ok(client)
+    }
+
+    /// A token that's good for a while yet.
+    pub fn token(&mut self) -> Result<&AccessToken, SyncError> {
+        if self.token.as_ref().is_none_or(|token| token.expires_at < Instant::now() + MARGIN) {
+            self.refresh()?;
+        }
+        self.token.as_ref().ok_or(SyncError::SignInAgain)
     }
 
     fn refresh(&mut self) -> Result<(), SyncError> {
@@ -248,6 +258,8 @@ impl Orders<'_> {
 
 pub(crate) fn run(
     connect: Connect<'_>,
+    post: &mut dyn outbox::Post,
+    me: &str,
     store: &mut Store,
     commands: &Receiver<Command>,
     told: &AtomicBool,
@@ -257,7 +269,7 @@ pub(crate) fn run(
     let mut failures = 0;
     let mut last = None;
     loop {
-        let error = match stay(connect, store, &mut orders, &mut failures, &mut last, told, tell) {
+        let error = match stay(connect, post, me, store, &mut orders, &mut failures, &mut last, told, tell) {
             Ok(never) => match never {},
             Err(error) => error,
         };
@@ -292,8 +304,11 @@ pub(crate) fn run(
 }
 
 /// Connects, and keeps syncing for as long as that goes well.
+#[allow(clippy::too_many_arguments)]
 fn stay(
     connect: Connect<'_>,
+    post: &mut dyn outbox::Post,
+    me: &str,
     store: &mut Store,
     orders: &mut Orders<'_>,
     failures: &mut u32,
@@ -308,10 +323,21 @@ fn stay(
         }
         *last = None;
         tell(Event::UpToDate);
+        outbox::send(post, store, tell)?;
+        outbox::drafts(&mut *mailbox, store, tell)?;
+        // Works through what's new: none of it takes long at a time.
+        while sort(store, me)? {
+            attend(&mut *mailbox, store, &orders.now()?, tell)?;
+            tell(Event::Changed);
+        }
+        while index(store, 40)? {
+            attend(&mut *mailbox, store, &orders.now()?, tell)?;
+        }
         let since = now() - KEEP.as_secs().cast_signed();
         let began = Instant::now();
         while bodies(&mut *mailbox, store, since, BODIES, tell)? {
             attend(&mut *mailbox, store, &orders.now()?, tell)?;
+            outbox::send(post, store, tell)?;
             // Many bodies take long: new mail is looked for in between.
             if began.elapsed() > LOOK_UNTOLD {
                 break;
@@ -326,7 +352,8 @@ fn stay(
         // Until it's time to look, or something is asked for: seeing to what's due meanwhile.
         loop {
             wake(store, tell)?;
-            let due = store.next_due(now())?.map(|due| Duration::from_secs((due - now()).max(0).unsigned_abs()));
+            let due = [store.next_due(now())?, store.next_outgoing(now())?, outbox::next_draft(store)?].into_iter().flatten().min();
+            let due = due.map(|due| Duration::from_secs((due - now()).max(0).unsigned_abs()));
             let left = look.saturating_duration_since(Instant::now());
             let wait = left.min(due.unwrap_or(left)).min(LOOK_UNTOLD);
             let before = (Instant::now(), SystemTime::now());
@@ -338,6 +365,8 @@ fn stay(
                 break;
             }
             attend(&mut *mailbox, store, &[], tell)?;
+            outbox::send(post, store, tell)?;
+            outbox::drafts(&mut *mailbox, store, tell)?;
         }
     }
 }
