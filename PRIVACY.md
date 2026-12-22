@@ -48,4 +48,4 @@ account) or at [myaccount.google.com/permissions](https://myaccount.google.com/p
 ## Contact
 
 Questions about this policy: open an issue at
-[github.com/111citex/Wayemail](https://github.com/111citex/Wayemail/issues).
+[github.com/waycollection/Wayemail](https://github.com/waycollection/Wayemail/issues).
