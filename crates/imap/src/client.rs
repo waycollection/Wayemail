@@ -21,6 +21,17 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// Gmail takes mail up to 50 MB. More than this in one piece isn't mail.
 const LONGEST: usize = 128 * 1024 * 1024;
 
+/// What Gmail says when the same may well work later.
+const BUSY: &[&str] = &[
+    "[UNAVAILABLE]", "[OVERQUOTA]", "[THROTTLED]", "[INUSE]", "[LIMIT]", "[SERVERBUG]",
+    "TOO MANY SIMULTANEOUS", "SYSTEM ERROR", "TEMPORARY", "TRY AGAIN", "BANDWIDTH LIMITS",
+];
+
+fn says(why: &str, any: &[&str]) -> bool {
+    let why = why.to_ascii_uppercase();
+    any.iter().any(|words| why.contains(words))
+}
+
 pub type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
 pub struct Client<S: Read + Write> {
@@ -69,7 +80,9 @@ impl<S: Read + Write> Client<S> {
     pub fn authenticate(&mut self, address: &str, token: &AccessToken) -> Result<()> {
         let who = STANDARD.encode(format!("user={address}\x01auth=Bearer {}\x01\x01", token.secret()));
         match self.command(&format!("AUTHENTICATE XOAUTH2 {who}")) {
-            Err(ImapError::Refused(_)) => Err(ImapError::SignInRefused),
+            Err(ImapError::Refused(why)) if says(&why, &["AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "EXPIRED", "INVALID CREDENTIALS"]) => {
+                Err(ImapError::SignInRefused)
+            }
             other => other.map(|_| ()),
         }
     }
@@ -105,6 +118,7 @@ impl<S: Read + Write> Client<S> {
                 let (result, why) = text.trim_end().split_once(' ').unwrap_or((text.trim_end(), ""));
                 return match result.to_ascii_uppercase().as_str() {
                     "OK" => Ok(answers),
+                    "NO" if says(why, BUSY) => Err(ImapError::Busy(why.into())),
                     "NO" => Err(ImapError::Refused(why.into())),
                     _ => Err(ImapError::Protocol(why.into())),
                 };

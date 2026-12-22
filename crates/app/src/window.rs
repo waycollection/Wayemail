@@ -51,6 +51,7 @@ pub enum Health {
     First { done: u32, total: u32 },
     Offline,
     SignInAgain,
+    NoKeyring,
     Problem(SharedString),
 }
 
@@ -60,6 +61,8 @@ pub struct Opened {
     pub header: Header,
     /// Nothing while it's on its way.
     pub body: Option<Arc<Readable>>,
+    /// Google couldn't give it.
+    pub lacks_body: bool,
     pub unfolded: bool,
     /// A very long text shown whole.
     pub whole: bool,
@@ -70,13 +73,18 @@ struct Read {
     threads: Vec<u64>,
     unread: HashMap<View, u32>,
     labels: Vec<String>,
-    opened: Option<(u64, Vec<(Header, Option<Arc<Readable>>)>)>,
+    opened: Option<Vec<ReadMessage>>,
 }
+
+/// A message, its body if it's here, and whether it couldn't be had.
+type ReadMessage = (Header, Option<Arc<Readable>>, bool);
 
 pub struct Mail {
     pub settings: Settings,
     pub stage: Stage,
     pub health: Health,
+    /// The mail kept here couldn't be read, the last time it was tried.
+    unreadable: Option<SharedString>,
     client: Option<ClientFile>,
     /// For what's drawn and done.
     pub store: Option<Store>,
@@ -115,6 +123,7 @@ impl Mail {
             settings: Settings::read(&places::settings()),
             stage: Stage::SignedOut { why: None },
             health: Health::Good,
+            unreadable: None,
             client: None,
             store: None,
             reader: None,
@@ -232,7 +241,8 @@ impl Mail {
         cx.notify();
     }
 
-    pub fn sign_in(&mut self, cx: &mut Context<Self>) {
+    /// Signs in, with `only` this account if it's one that was signed in before.
+    pub fn sign_in(&mut self, only: Option<Account>, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return self.begin(cx);
         };
@@ -242,7 +252,7 @@ impl Mail {
         // Waiting for the browser takes minutes: a thread of its own, not one of the shared ones.
         let (answer, answered) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = wayemail_auth::sign_in(&client, &cancel, |url| {
+            let result = wayemail_auth::sign_in(&client, only.as_ref(), &cancel, |url| {
                 show.send(url.to_owned()).ok();
             })
             .and_then(|(account, token)| wayemail_auth::save(&account, &token).map(|()| account));
@@ -314,19 +324,12 @@ impl Mail {
         let mut changed = false;
         for event in events {
             match event {
-                Event::Changed => {
-                    // Once everything is here, "first" is over.
-                    if let Health::First { done, total } = self.health
-                        && done >= total
-                    {
-                        self.health = Health::Good;
-                    }
-                    changed = true;
-                }
+                Event::Changed => changed = true,
                 Event::Progress { done, total } => self.health = Health::First { done, total },
                 Event::Offline => self.health = Health::Offline,
-                Event::Online => self.health = Health::Good,
+                Event::UpToDate => self.health = Health::Good,
                 Event::SignInAgain => self.health = Health::SignInAgain,
+                Event::NoKeyring => self.health = Health::NoKeyring,
                 Event::Problem(what) => self.health = Health::Problem(what.into()),
                 Event::ActionRefused { why, .. } => {
                     cx.show_toast(Toast::new(format!("Gmail didn't do that: {why}")).kind(ToastKind::Warning));
@@ -374,11 +377,12 @@ impl Mail {
             this.update(cx, |this, cx| {
                 this.reading = false;
                 let current = asked == (this.view.clone(), this.effective_sort(), this.selected);
+                this.unreadable = None;
                 match read {
                     Ok(read) if current => this.show(read, cx),
                     Ok(_) => this.read_again = true,
                     Err(error) => {
-                        this.health = Health::Problem(format!("The mail kept here can't be read: {error}").into());
+                        this.unreadable = Some(format!("The mail kept here can't be read: {error}").into());
                     }
                 }
                 if std::mem::take(&mut this.read_again) {
@@ -397,7 +401,7 @@ impl Mail {
         self.labels = read.labels;
         self.listed = true;
         self.rows.clear();
-        let Some((_, messages)) = read.opened else {
+        let Some(messages) = read.opened else {
             return;
         };
         if messages.is_empty() {
@@ -406,13 +410,13 @@ impl Mail {
             self.opened.clear();
             return;
         }
-        let first_unread = messages.iter().position(|(header, _)| !header.seen);
+        let first_unread = messages.iter().position(|(header, ..)| !header.seen);
         let newest = messages.len() - 1;
         let before = std::mem::take(&mut self.opened);
         self.opened = messages
             .into_iter()
             .enumerate()
-            .map(|(at, (header, body))| {
+            .map(|(at, (header, body, lacks_body))| {
                 let known = before.iter().find(|opened| opened.header.msgid == header.msgid);
                 Opened {
                     // Newest open, and what wasn't read yet.
@@ -423,6 +427,7 @@ impl Mail {
                     whole: known.is_some_and(|known| known.whole),
                     header,
                     body,
+                    lacks_body,
                 }
             })
             .collect();
@@ -577,6 +582,11 @@ impl Mail {
         let keys = &event.keystroke.modifiers;
         let typed = event.keystroke.key_char.as_deref();
         let key = event.keystroke.key.as_str();
+        // A key held down goes on through the list, but does things only once: each of these
+        // selects the next conversation, and held they'd go through the whole inbox.
+        if event.is_held && !matches!(key, "j" | "k" | "up" | "down") {
+            return;
+        }
         if keys.control || keys.alt || keys.platform {
             if keys.control && key == "r" {
                 self.refresh(cx);
@@ -703,8 +713,18 @@ impl Mail {
             .text_size(px(12.))
             .text_color(secondary);
         let text = |text: SharedString| div().min_w_0().truncate().child(text);
+        if let Some(what) = &self.unreadable {
+            return line.child(text(what.clone()));
+        }
         match &self.health {
             Health::Good => line,
+            Health::NoKeyring => line
+                .child(text("Your sign-in is in the keyring, which is locked or missing".into()))
+                .child(
+                    Button::new("try-keyring", "Try again")
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _, _, cx| this.begin(cx))),
+                ),
             Health::First { done, total } => line
                 .child(Spinner::new("syncing").size(ButtonSize::Mini))
                 .child(text(format!("Getting your mail: {done} of {total}").into())),
@@ -716,7 +736,10 @@ impl Mail {
                 Button::new("sign-in-again", "Sign in")
                     .style(ButtonStyle::Prominent)
                     .size(ButtonSize::Small)
-                    .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let only = this.settings.account.clone().map(|address| Account { address });
+                        this.sign_in(only, cx);
+                    })),
             ),
         }
     }
@@ -759,7 +782,13 @@ impl Mail {
                     }),
             )
             .child(div().pt_1().child(heading("Account")))
-            .child(div().truncate().child(SharedString::from(self.settings.account.clone().unwrap_or_default())));
+            .child(div().truncate().child(SharedString::from(self.settings.account.clone().unwrap_or_default())))
+            .child(div().flex().child(Button::new("another-account", "Use another account").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.settings_open = false;
+                    this.sign_in(None, cx);
+                },
+            ))));
         div().absolute().bottom_0().right_0().child(
             deferred(
                 anchored()
@@ -848,7 +877,7 @@ impl Mail {
             }
             _ => Button::new("sign-in", "Sign in with Google")
                 .style(ButtonStyle::Prominent)
-                .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.sign_in(None, cx))),
         };
         div()
             .size_full()
@@ -881,9 +910,10 @@ fn read_store(
                     Some(body) => Some(body.clone()),
                     None => store.body(header.msgid)?.map(|raw| Arc::new(readable(&raw))),
                 };
-                messages.push((header, body));
+                let lacks_body = body.is_none() && store.lacks_body(header.msgid)?;
+                messages.push((header, body, lacks_body));
             }
-            Some((thrid, messages))
+            Some(messages)
         }
     };
     Ok(Read {

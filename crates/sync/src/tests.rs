@@ -85,7 +85,9 @@ struct Gmail {
     modseq: u64,
     /// Calls left before the connection drops.
     calls_left: Option<u32>,
-    refuses: bool,
+    refuses: Option<ImapError>,
+    /// Messages Google can't give, by number.
+    broken: Vec<u32>,
     /// Every header given, and body asked for.
     headers_given: Vec<u32>,
     bodies_asked: Vec<u32>,
@@ -151,6 +153,9 @@ impl Mailbox for Gmail {
     fn headers(&mut self, from: u32, to: u32) -> wayemail_imap::Result<Vec<Header>> {
         self.call()?;
         assert!(from <= to, "{from}:{to}");
+        if self.broken.iter().any(|uid| (from..=to).contains(uid)) {
+            return Err(ImapError::Refused("Some messages could not be FETCHed (Failure)".into()));
+        }
         let found: Vec<Header> = self.mail.range(from..=to).map(|(_, (header, _))| header.clone()).collect();
         self.headers_given.extend(found.iter().map(|header| header.uid));
         if let Some(meanwhile) = self.meanwhile.take() {
@@ -162,6 +167,9 @@ impl Mailbox for Gmail {
     fn body(&mut self, uid: u32) -> wayemail_imap::Result<Option<Vec<u8>>> {
         self.call()?;
         self.bodies_asked.push(uid);
+        if self.broken.contains(&uid) {
+            return Err(ImapError::Refused("Some messages could not be FETCHed (Failure)".into()));
+        }
         Ok(self.mail.contains_key(&uid).then(|| format!("Subject: {uid}\r\n\r\nbody {uid}").into_bytes()))
     }
 
@@ -185,8 +193,8 @@ impl Mailbox for Gmail {
 
     fn apply(&mut self, uid: u32, action: &Action) -> wayemail_imap::Result<()> {
         self.call()?;
-        if self.refuses {
-            return Err(ImapError::Refused("no".into()));
+        if let Some(error) = &self.refuses {
+            return Err(error.clone());
         }
         self.applied.push((uid, *action));
         match action {
@@ -332,7 +340,7 @@ fn a_refused_action_is_undone() {
     let (mut gmail, (_folder, mut store)) = (Gmail::with(1), store());
     sync(&mut gmail, &mut store).unwrap();
     store.act(1, Action::Archive).unwrap();
-    gmail.refuses = true;
+    gmail.refuses = Some(ImapError::Refused("no".into()));
     let events = RefCell::new(Vec::new());
     pass(&mut gmail, &mut store, &mut || Ok(vec![]), &|event| events.borrow_mut().push(event)).unwrap();
     assert!(events.borrow().contains(&Event::ActionRefused { msgid: 1, why: "no".into() }));
@@ -406,6 +414,84 @@ fn an_opened_message_comes_at_once() {
     attend(&mut gmail, &mut store, &[1, 1, 99], &|_| ()).unwrap();
     assert_eq!(gmail.bodies_asked, [1]);
     assert!(store.body(1).unwrap().is_some());
+}
+
+// ---- What Google won't give or do
+
+#[test]
+fn one_broken_message_doesnt_stop_the_rest() {
+    let (mut gmail, (_folder, mut store)) = (Gmail::with(1200), store());
+    gmail.broken = vec![300, 900];
+    sync(&mut gmail, &mut store).unwrap();
+    assert_eq!(all(&store, &View::Inbox).len(), 1198);
+    gmail.arrive();
+    sync(&mut gmail, &mut store).unwrap();
+    assert_eq!(all(&store, &View::Inbox)[0], 1201);
+    // Mended at Google: it comes after all.
+    gmail.broken.clear();
+    sync(&mut gmail, &mut store).unwrap();
+    assert_eq!(all(&store, &View::Inbox).len(), 1201);
+}
+
+/// Refusing everything is another matter: that isn't an account without mail.
+#[test]
+fn refusing_everything_is_a_problem() {
+    let (mut gmail, (_folder, mut store)) = (Gmail::with(600), store());
+    gmail.broken = (1..=600).collect();
+    assert!(matches!(sync(&mut gmail, &mut store), Err(SyncError::Problem(_))));
+    assert_eq!(store.state().unwrap().unwrap().backfilled_to, Some(601));
+}
+
+#[test]
+fn a_broken_body_doesnt_stop_the_others() {
+    let (mut gmail, (_folder, mut store)) = (Gmail::with(3), store());
+    sync(&mut gmail, &mut store).unwrap();
+    gmail.broken = vec![3];
+    attend(&mut gmail, &mut store, &[3], &|_| ()).unwrap();
+    assert!(store.lacks_body(3).unwrap());
+    assert!(!bodies(&mut gmail, &mut store, 0, 10, &|_| ()).unwrap());
+    assert_eq!(gmail.bodies_asked, [3, 2, 1]);
+    assert_eq!(store.body(3).unwrap(), None);
+    // Asked for again by hand, it's tried again.
+    gmail.broken.clear();
+    attend(&mut gmail, &mut store, &[3], &|_| ()).unwrap();
+    assert!(!store.lacks_body(3).unwrap() && store.body(3).unwrap().is_some());
+}
+
+/// Deleted here before its body came, then taken back out of the Trash on a phone.
+#[test]
+fn a_message_that_comes_back_has_its_text() {
+    let (mut gmail, (_folder, mut store)) = (Gmail::with(1), store());
+    sync(&mut gmail, &mut store).unwrap();
+    let mut back = gmail.mail.remove(&1).unwrap();
+    bodies(&mut gmail, &mut store, 0, 10, &|_| ()).unwrap();
+    assert_eq!(store.body(1).unwrap(), None);
+    back.0.uid = 2;
+    gmail.modseq += 1;
+    gmail.uidnext = 3;
+    gmail.mail.insert(2, back);
+    sync(&mut gmail, &mut store).unwrap();
+    bodies(&mut gmail, &mut store, 0, 10, &|_| ()).unwrap();
+    assert!(store.body(1).unwrap().is_some());
+}
+
+#[test]
+fn actions_wait_while_google_is_busy() {
+    let (mut gmail, (_folder, mut store)) = (Gmail::with(2), store());
+    sync(&mut gmail, &mut store).unwrap();
+    store.act(1, Action::Archive).unwrap();
+    for error in [ImapError::Busy("[UNAVAILABLE] Later".into()), ImapError::Protocol("?".into())] {
+        gmail.refuses = Some(error);
+        gmail.arrive();
+        // New mail still comes meanwhile.
+        sync(&mut gmail, &mut store).unwrap();
+        assert_eq!(store.queued().unwrap().len(), 1);
+        assert!(!all(&store, &View::Inbox).contains(&1));
+    }
+    assert_eq!(all(&store, &View::Inbox), [4, 3, 2]);
+    gmail.refuses = None;
+    sync(&mut gmail, &mut store).unwrap();
+    assert_eq!(gmail.applied, [(1, Action::Archive)]);
 }
 
 // ---- The worker
@@ -486,8 +572,40 @@ fn comes_back_after_being_offline() {
     let events = events.into_inner();
     let at = |event: Event| events.iter().position(|other| *other == event);
     assert_eq!(at(Event::Offline), Some(0));
-    assert!(at(Event::Online) > at(Event::Offline), "{events:?}");
+    assert!(at(Event::UpToDate) > at(Event::Offline), "{events:?}");
     assert_eq!(all(&store, &View::Inbox).len(), 3);
+}
+
+#[test]
+fn without_a_keyring_it_stops_asking() {
+    let (_folder, mut store) = store();
+    let (_commands, orders) = mpsc::channel();
+    let events = RefCell::new(Vec::new());
+    run(&mut || Err(SyncError::NoKeyring), &mut store, &orders, &|event| events.borrow_mut().push(event));
+    assert_eq!(events.into_inner(), [Event::NoKeyring]);
+}
+
+/// A connection that drops at the same body each time isn't tried again every second.
+#[test]
+fn waits_grow_when_only_bodies_fail() {
+    let (_folder, mut store) = store();
+    let gmail = Rc::new(RefCell::new(Gmail::with(1)));
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs().cast_signed();
+    gmail.borrow_mut().mail.values_mut().for_each(|(header, _)| header.date = now);
+    let (commands, orders) = mpsc::channel();
+    let tries = RefCell::new(Vec::new());
+    let mut connect = || {
+        tries.borrow_mut().push(std::time::Instant::now());
+        if tries.borrow().len() == 3 {
+            commands.send(Command::Stop).unwrap();
+        }
+        // Enough calls for the pass (the first has the backfill), none for the body.
+        gmail.borrow_mut().calls_left = Some(if tries.borrow().len() == 1 { 2 } else { 1 });
+        Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>)
+    };
+    run(&mut connect, &mut store, &orders, &|_| ());
+    let tries = tries.into_inner();
+    assert!(tries[2] - tries[1] >= Duration::from_secs(2), "{:?}", tries[2] - tries[1]);
 }
 
 /// The window closed: its worker ends with it.

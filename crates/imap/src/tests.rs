@@ -296,3 +296,30 @@ fn labels_decode() {
     assert_eq!(gmail::decode_label("قهوة".as_bytes()), "قهوة");
     assert_eq!(gmail::decode_label(b"broken &zz"), "broken &zz");
 }
+
+/// Only a sign-in that's really refused asks the user to sign in again.
+#[test]
+fn a_busy_gmail_doesnt_refuse_the_sign_in() {
+    for (reply, expected) in [
+        ("{tag} NO [UNAVAILABLE] Temporary failure\r\n", ImapError::Busy("[UNAVAILABLE] Temporary failure".into())),
+        ("{tag} NO [ALERT] Too many simultaneous connections. (Failure)\r\n", ImapError::Busy("[ALERT] Too many simultaneous connections. (Failure)".into())),
+        ("{tag} NO [ALERT] Your account is not enabled for IMAP use.\r\n", ImapError::Refused("[ALERT] Your account is not enabled for IMAP use.".into())),
+    ] {
+        assert_eq!(client(&[(AUTH, reply)]).authenticate("me@gmail.com", &token()), Err(expected));
+    }
+}
+
+#[test]
+fn busy_and_refused_are_told_apart() {
+    let mut client = opened(&[
+        ("UID STORE 1 +FLAGS.SILENT (\\Seen)", "{tag} NO [OVERQUOTA] Account exceeded bandwidth limits\r\n"),
+        ("UID STORE 1 +FLAGS.SILENT (\\Seen)", "{tag} NO [THROTTLED] Wait\r\n"),
+        ("UID STORE 1 +FLAGS.SILENT (\\Seen)", "{tag} NO System Error (Failure)\r\n"),
+        ("UID STORE 1 +FLAGS.SILENT (\\Seen)", "{tag} NO [NONEXISTENT] No such message\r\n"),
+    ]);
+    let mut apply = || client.apply(1, &Action::Read(true)).unwrap_err();
+    for _ in 0..3 {
+        assert!(matches!(apply(), ImapError::Busy(_)));
+    }
+    assert!(matches!(apply(), ImapError::Refused(_)));
+}

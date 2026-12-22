@@ -101,6 +101,7 @@ impl Session {
         let failed = |error: AuthError| match error {
             AuthError::Network(_) => SyncError::Offline,
             AuthError::Revoked => SyncError::SignInAgain,
+            AuthError::NoKeyring => SyncError::NoKeyring,
             error => SyncError::Problem(error.to_string()),
         };
         if self.lasting.is_none() {
@@ -126,6 +127,8 @@ pub(crate) type Connect<'a> = &'a mut dyn FnMut() -> Result<Box<dyn Mailbox>, Sy
 struct Orders<'a> {
     commands: &'a Receiver<Command>,
     wanted: Vec<u64>,
+    /// Handed out last, and perhaps not got yet.
+    taken: Vec<u64>,
 }
 
 impl Orders<'_> {
@@ -140,12 +143,16 @@ impl Orders<'_> {
         }
     }
 
-    /// Everything asked for by now.
+    /// Everything asked for since the last time, which has been seen to if this is called again.
     fn now(&mut self) -> Result<Vec<u64>, SyncError> {
+        self.taken.clear();
         loop {
             match self.commands.try_recv() {
                 Ok(command) => self.take(command)?,
-                Err(TryRecvError::Empty) => return Ok(self.wanted.clone()),
+                Err(TryRecvError::Empty) => {
+                    self.taken = std::mem::take(&mut self.wanted);
+                    return Ok(self.taken.clone());
+                }
                 Err(TryRecvError::Disconnected) => return Err(SyncError::Stopped),
             }
         }
@@ -162,7 +169,7 @@ impl Orders<'_> {
 }
 
 pub(crate) fn run(connect: Connect<'_>, store: &mut Store, commands: &Receiver<Command>, tell: &dyn Fn(Event)) {
-    let mut orders = Orders { commands, wanted: Vec::new() };
+    let mut orders = Orders { commands, wanted: Vec::new(), taken: Vec::new() };
     let mut failures = 0;
     let mut last = None;
     loop {
@@ -176,6 +183,11 @@ pub(crate) fn run(connect: Connect<'_>, store: &mut Store, commands: &Receiver<C
                 tell(Event::SignInAgain);
                 return;
             }
+            // Asking for the keyring's password again and again would only be a nuisance.
+            SyncError::NoKeyring => {
+                tell(Event::NoKeyring);
+                return;
+            }
             SyncError::Offline => Event::Offline,
             SyncError::Problem(what) => Event::Problem(what.clone()),
         };
@@ -185,6 +197,9 @@ pub(crate) fn run(connect: Connect<'_>, store: &mut Store, commands: &Receiver<C
             last = Some(error);
         }
         failures += 1;
+        // What was being got when it failed is still wanted.
+        let taken = std::mem::take(&mut orders.taken);
+        orders.wanted.extend(taken);
         if orders.wait(backoff(failures)).is_err() {
             return;
         }
@@ -203,12 +218,8 @@ fn stay(
     let mut mailbox = connect()?;
     loop {
         pass(&mut *mailbox, store, &mut || orders.now(), tell)?;
-        // Only a pass that went well shows that all is well again.
-        *failures = 0;
-        if last.take().is_some() {
-            tell(Event::Online);
-        }
-        orders.wanted.clear();
+        *last = None;
+        tell(Event::UpToDate);
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
         let since = now.saturating_sub(KEEP).as_secs().cast_signed();
         let began = Instant::now();
@@ -219,6 +230,8 @@ fn stay(
                 break;
             }
         }
+        // Only now: a connection that always drops at the same body is no better for its passes.
+        *failures = 0;
         if began.elapsed() <= LOOK_EVERY {
             orders.wait(LOOK_EVERY)?;
         }

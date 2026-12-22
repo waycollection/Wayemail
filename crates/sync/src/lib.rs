@@ -18,9 +18,12 @@ pub enum Event {
     /// The first sync: how many messages of how many are here.
     Progress { done: u32, total: u32 },
     Offline,
-    Online,
+    /// Everything is as it is at Gmail: said after each pass that went well.
+    UpToDate,
     /// Google no longer takes the sign-in. Syncing has stopped.
     SignInAgain,
+    /// The keyring with the sign-in is missing or stayed locked. Syncing has stopped.
+    NoKeyring,
     /// Google wouldn't do something, and it was undone here.
     ActionRefused { msgid: u64, why: String },
     /// Something the user has to see to.
@@ -31,6 +34,7 @@ pub enum Event {
 pub enum SyncError {
     Offline,
     SignInAgain,
+    NoKeyring,
     Problem(String),
     /// Asked to stop.
     Stopped,
@@ -42,7 +46,7 @@ impl From<ImapError> for SyncError {
             ImapError::Disconnected => Self::Offline,
             ImapError::SignInRefused => Self::SignInAgain,
             ImapError::Refused(why) => Self::Problem(why),
-            ImapError::Protocol(_) => Self::Problem(error.to_string()),
+            ImapError::Busy(_) | ImapError::Protocol(_) => Self::Problem(error.to_string()),
         }
     }
 }

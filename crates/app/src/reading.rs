@@ -172,6 +172,7 @@ impl Mail {
         let text = |text: SharedString| div().text_size(px(14.)).line_height(px(21.)).text_selectable(true).child(text);
         let quiet = |text: &'static str| div().text_color(secondary).child(text);
         let body = match &opened.body {
+            None if opened.lacks_body => quiet("Gmail couldn't give this message's text"),
             None => div()
                 .flex()
                 .items_center()

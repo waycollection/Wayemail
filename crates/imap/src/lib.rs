@@ -32,6 +32,8 @@ pub struct Changed {
 pub enum ImapError {
     Disconnected,
     SignInRefused,
+    /// Google said not now, and why.
+    Busy(String),
     /// Google said no, and why.
     Refused(String),
     /// Something that isn't IMAP as we know it.
@@ -43,6 +45,7 @@ impl fmt::Display for ImapError {
         match self {
             Self::Disconnected => f.write_str("The connection to Gmail was lost"),
             Self::SignInRefused => f.write_str("Gmail didn't take the sign-in"),
+            Self::Busy(why) => write!(f, "Gmail is busy: {why}"),
             Self::Refused(why) => write!(f, "Gmail refused: {why}"),
             Self::Protocol(what) => write!(f, "Gmail's answer wasn't understood: {what}"),
         }

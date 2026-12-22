@@ -74,9 +74,14 @@ fn granted(scope: &str) -> String {
 }
 
 fn sign_in_with(reply: String) -> (Result<(Account, RefreshToken), AuthError>, String, String) {
+    sign_in_only(None, reply)
+}
+
+fn sign_in_only(only: Option<&str>, reply: String) -> (Result<(Account, RefreshToken), AuthError>, String, String) {
     let (uri, server) = token_server("200 OK", reply);
     let mut shown = String::new();
-    let result = sign_in(&client(uri), &AtomicBool::new(false), |url| {
+    let only = only.map(|address| Account { address: address.into() });
+    let result = sign_in(&client(uri), only.as_ref(), &AtomicBool::new(false), |url| {
         shown = url.to_owned();
         let part = |name: &str| {
             let rest = url.split(&format!("{name}=")).nth(1).unwrap();
@@ -169,6 +174,15 @@ fn signing_in_gives_the_account_and_token() {
 #[test]
 fn signing_in_without_allowing_mail_is_denied() {
     assert_eq!(sign_in_with(granted("openid email")).0.err(), Some(AuthError::Denied));
+}
+
+/// Signing in again must not turn into someone else's mail.
+#[test]
+fn signing_in_again_takes_the_same_account_only() {
+    let (result, shown, _) = sign_in_only(Some("other@gmail.com"), granted(MAIL));
+    assert_eq!(result.err(), Some(AuthError::AnotherAccount("someone@gmail.com".into())));
+    assert!(shown.contains("login_hint=other%40gmail.com"), "{shown}");
+    assert!(sign_in_only(Some("Someone@gmail.com"), granted(MAIL)).0.is_ok());
 }
 
 #[test]

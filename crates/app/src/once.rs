@@ -14,7 +14,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         Some(address) => Account { address },
         None => {
             println!("Signing in: answer in the browser.");
-            let (account, token) = wayemail_auth::sign_in(&client, &AtomicBool::new(false), |url| {
+            let (account, token) = wayemail_auth::sign_in(&client, None, &AtomicBool::new(false), |url| {
                 if Command::new("xdg-open").arg(url).spawn().is_err() {
                     println!("Open this in a browser: {url}");
                 }

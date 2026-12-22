@@ -112,12 +112,15 @@ const VERSION: i32 = 1;
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
+        // One that reads first and writes later is turned away if the other connection wrote in
+        // between; asking to write at once has it wait its turn instead.
+        db.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         let mut store = Self { db };
-        let tx = store.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = store.db.transaction()?;
         let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;

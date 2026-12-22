@@ -2,10 +2,16 @@
 
 use crate::{Event, SyncError, readable, snippet};
 use wayemail_imap::{ImapError, Mailbox};
-use wayemail_store::{Store, SyncState};
+use wayemail_store::{Header, Store, SyncState};
 
 /// How many numbers are asked for at once. Some have no message any more.
 const BATCH: u32 = 500;
+
+/// More broken messages than this in one batch, and it's something else that's wrong.
+const MOST_BROKEN: u32 = 20;
+
+/// How many messages that never came are asked for again in one pass.
+const MEND: usize = 50;
 
 /// A body bigger than this comes only when its message is opened.
 const BIG: u32 = 5 * 1024 * 1024;
@@ -43,7 +49,7 @@ pub fn pass(
     while state.highest_uid + 1 < there.uidnext {
         let from = state.highest_uid + 1;
         let to = (there.uidnext - 1).min(state.highest_uid.saturating_add(BATCH));
-        store.put_headers(&mailbox.headers(from, to)?)?;
+        store.put_headers(&headers(mailbox, from, to)?)?;
         state.highest_uid = to;
         store.set_state(&state)?;
         tell(Event::Changed);
@@ -75,7 +81,7 @@ pub fn pass(
             break;
         }
         let from = reached.saturating_sub(BATCH).max(1);
-        store.put_headers(&mailbox.headers(from, reached - 1)?)?;
+        store.put_headers(&headers(mailbox, from, reached - 1)?)?;
         state.backfilled_to = Some(from);
         store.set_state(&state)?;
         tell(Event::Progress { done: store.uids()?.len() as u32, total: there.exists });
@@ -83,17 +89,61 @@ pub fn pass(
         attend(mailbox, store, &urgent()?, tell)?;
     }
 
-    // What's gone.
+    // What's gone, and what never came.
     let here = store.uids()?;
     if here.len() != there.exists as usize {
         let still = mailbox.all_uids()?;
+        if still.is_empty() && there.exists > 0 {
+            return Err(SyncError::Problem("Gmail's answer wasn't understood: no messages where there are some".into()));
+        }
+        let missing: Vec<u32> = still
+            .iter()
+            .copied()
+            .filter(|uid| *uid <= state.highest_uid && here.binary_search(uid).is_err())
+            .take(MEND)
+            .collect();
         let gone: Vec<u32> = here.into_iter().filter(|uid| still.binary_search(uid).is_err()).collect();
         if !gone.is_empty() {
             store.remove_uids(&gone)?;
             tell(Event::Changed);
         }
+        for uid in missing {
+            match mailbox.headers(uid, uid) {
+                Ok(found) if found.is_empty() => {}
+                Ok(found) => {
+                    store.put_headers(&found)?;
+                    tell(Event::Changed);
+                }
+                // Still broken.
+                Err(ImapError::Refused(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     Ok(())
+}
+
+/// Headers from one number to another. Where Google can't give one, the others still come.
+fn headers(mailbox: &mut dyn Mailbox, from: u32, to: u32) -> Result<Vec<Header>, SyncError> {
+    let (mut found, mut refused) = (Vec::new(), 0);
+    let mut ranges = vec![(from, to)];
+    while let Some((from, to)) = ranges.pop() {
+        match mailbox.headers(from, to) {
+            Ok(headers) => found.extend(headers),
+            Err(ImapError::Refused(why)) if from == to => {
+                refused += 1;
+                if refused > MOST_BROKEN {
+                    return Err(SyncError::Problem(why));
+                }
+            }
+            Err(ImapError::Refused(_)) => {
+                let middle = from + (to - from) / 2;
+                ranges.extend([(from, middle), (middle + 1, to)]);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(found)
 }
 
 /// What can't wait: sends what was done here, and gets the bodies someone is waiting for.
@@ -110,13 +160,12 @@ pub fn attend(
         };
         match mailbox.apply(uid, &queued.action) {
             Ok(()) => store.done(queued.id)?,
-            Err(ImapError::Disconnected) => return Err(SyncError::Offline),
-            Err(error) => {
+            // Not now, or not clear: it waits for the next time, and those after it with it, so
+            // that they stay in order.
+            Err(ImapError::Busy(_) | ImapError::Protocol(_)) => break,
+            Err(ImapError::Disconnected | ImapError::SignInRefused) => return Err(SyncError::Offline),
+            Err(ImapError::Refused(why)) => {
                 store.undo(queued.id)?;
-                let why = match error {
-                    ImapError::Refused(why) => why,
-                    error => error.to_string(),
-                };
                 tell(Event::ActionRefused { msgid: queued.msgid, why });
                 tell(Event::Changed);
             }
@@ -152,9 +201,11 @@ pub fn bodies(
 }
 
 fn fetch(mailbox: &mut dyn Mailbox, store: &mut Store, msgid: u64, uid: u32) -> Result<(), SyncError> {
-    // One that's gone is kept as empty until the pass that forgets it, or it'd be asked for
-    // again and again.
-    let raw = mailbox.body(uid)?.unwrap_or_default();
-    store.put_body(msgid, &raw, &snippet(&readable(&raw).text))?;
+    match mailbox.body(uid) {
+        Ok(Some(raw)) => store.put_body(msgid, &raw, &snippet(&readable(&raw).text))?,
+        // Gone, or broken: noted, or it'd be asked for again and again.
+        Ok(None) | Err(ImapError::Refused(_)) => store.no_body(msgid)?,
+        Err(error) => return Err(error.into()),
+    }
     Ok(())
 }

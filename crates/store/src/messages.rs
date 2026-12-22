@@ -150,7 +150,8 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT (msgid) DO UPDATE SET thrid = ?2, uid = ?3, subject = ?4, from_name = ?5,
                      from_address = ?6, to_whom = ?7, date = ?8, size = ?9, has_attachment = ?10,
-                     server_seen = ?11, server_starred = ?12, server_labels = ?13, server_trashed = 0",
+                     server_seen = ?11, server_starred = ?12, server_labels = ?13, server_trashed = 0,
+                     has_body = CASE has_body WHEN 2 THEN 0 ELSE has_body END",
             )?
             .execute(params![
                 id(header.msgid),
@@ -184,6 +185,19 @@ impl Store {
             tx.execute("INSERT OR REPLACE INTO bodies (msgid, raw) VALUES (?1, ?2)", params![id(msgid), packed])?;
         }
         tx.commit()
+    }
+
+    /// Whether a message's body was asked for and couldn't be had.
+    pub fn lacks_body(&self, msgid: u64) -> Result<bool> {
+        self.db
+            .prepare_cached("SELECT 1 FROM messages WHERE msgid = ?1 AND has_body = 2")?
+            .exists([id(msgid)])
+    }
+
+    /// Google couldn't give a message's body: it isn't asked for again by itself.
+    pub fn no_body(&mut self, msgid: u64) -> Result<()> {
+        self.db.execute("UPDATE messages SET has_body = 2 WHERE msgid = ?1 AND has_body = 0", [id(msgid)])?;
+        Ok(())
     }
 
     pub fn body(&self, msgid: u64) -> Result<Option<Vec<u8>>> {
@@ -265,6 +279,7 @@ impl Store {
             .prepare_cached(
                 "SELECT msgid, uid FROM messages
                  WHERE has_body = 0 AND date >= ?1 AND size <= ?2 AND uid IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM views v WHERE v.label = '' AND v.msgid = messages.msgid)
                  ORDER BY date DESC LIMIT ?3",
             )?
             .query_map(params![since, max_size, limit], |row| Ok((read_id(row, 0)?, row.get(1)?)))?

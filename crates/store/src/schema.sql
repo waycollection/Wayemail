@@ -11,6 +11,7 @@ CREATE TABLE messages (
     size INTEGER NOT NULL,
     has_attachment INTEGER NOT NULL,
     snippet TEXT NOT NULL DEFAULT '',
+    -- 0: not yet. 1: kept. 2: Google couldn't give it.
     has_body INTEGER NOT NULL DEFAULT 0,
     -- What Google last said.
     server_seen INTEGER NOT NULL,

@@ -274,6 +274,30 @@ fn two_connections_read_while_one_writes() {
     drop(tx);
 }
 
+/// The sync looks something up, the window acts, the sync writes what it found: neither is turned
+/// away, as the window waits until the sync is done.
+#[test]
+fn one_that_reads_and_then_writes_isnt_turned_away() {
+    let (folder, mut worker) = store();
+    let mut window = Store::open(&folder.path().join("mail.db")).unwrap();
+    worker.put_headers(&[mail(1)]).unwrap();
+    let tx = worker.db.transaction().unwrap();
+    tx.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get::<_, u32>(0)).unwrap();
+    let acting = std::thread::spawn(move || window.act(1, Action::Star(true)));
+    std::thread::sleep(Duration::from_millis(100));
+    tx.execute("UPDATE messages SET server_seen = 1", []).unwrap();
+    tx.commit().unwrap();
+    acting.join().unwrap().unwrap();
+}
+
+#[test]
+fn bodies_of_deleted_mail_arent_missing() {
+    let (_folder, mut store) = store();
+    store.put_headers(&[mail(1), mail(2)]).unwrap();
+    store.act(1, Action::Delete).unwrap();
+    assert_eq!(store.missing_bodies(0, 5000, 10).unwrap(), [(2, 2)]);
+}
+
 /// `cargo test --release -p wayemail-store -- --ignored --nocapture`
 #[test]
 #[ignore = "measures"]
