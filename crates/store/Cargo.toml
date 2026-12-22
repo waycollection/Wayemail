@@ -1,0 +1,15 @@
+[package]
+name = "wayemail-store"
+description = "Mail kept on this computer, in SQLite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde_json = "1"
+zstd = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

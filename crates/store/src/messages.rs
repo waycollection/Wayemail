@@ -1,0 +1,416 @@
+//! Reading and writing messages, and the views they show in.
+
+use crate::{Action, Column, Header, Result, Sort, Store, SyncState, ThreadRow, View, actions};
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
+
+const INBOX: &str = "\\Inbox";
+const STARRED: &str = "\\Starred";
+const SENT: &str = "\\Sent";
+
+impl View {
+    /// What the view is called in the `views` table.
+    fn label(&self) -> &str {
+        match self {
+            Self::Inbox => INBOX,
+            Self::Starred => STARRED,
+            Self::Important => "\\Important",
+            Self::Sent => SENT,
+            Self::Drafts => "\\Draft",
+            Self::AllMail => "",
+            Self::Label(name) => name,
+        }
+    }
+}
+
+/// SQLite's integers are signed: the same 64 bits, read the other way.
+pub(crate) fn id(id: u64) -> i64 {
+    id.cast_signed()
+}
+
+fn read_id(row: &Row<'_>, at: usize) -> Result<u64> {
+    Ok(row.get::<_, i64>(at)?.cast_unsigned())
+}
+
+fn to_json(labels: &[String]) -> String {
+    serde_json::to_string(labels).unwrap_or_default()
+}
+
+fn from_json(text: &str) -> Vec<String> {
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+/// Works out what's shown of a message, from what Google said and the actions still queued.
+pub(crate) fn show(db: &Connection, msgid: u64) -> Result<()> {
+    let found = db
+        .prepare_cached(
+            "SELECT thrid, date, server_seen, server_starred, server_labels, server_trashed
+             FROM messages WHERE msgid = ?1",
+        )?
+        .query_row([id(msgid)], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                Shown {
+                    seen: row.get(2)?,
+                    starred: row.get(3)?,
+                    labels: from_json(&row.get::<_, String>(4)?),
+                    trashed: row.get(5)?,
+                },
+            ))
+        })
+        .optional()?;
+    let Some((thrid, date, mut shown)) = found else {
+        return Ok(());
+    };
+    for queued in actions::queued_for(db, msgid)? {
+        shown.apply(queued.action);
+    }
+    db.prepare_cached("UPDATE messages SET seen = ?2, starred = ?3 WHERE msgid = ?1")?
+        // What's deleted never counts as unread.
+        .execute(params![id(msgid), shown.seen || shown.trashed, shown.starred])?;
+    db.prepare_cached("DELETE FROM views WHERE msgid = ?1")?.execute([id(msgid)])?;
+    if shown.trashed {
+        return Ok(());
+    }
+    let mut put = db.prepare_cached("INSERT OR IGNORE INTO views (label, msgid, thrid, date) VALUES (?1, ?2, ?3, ?4)")?;
+    let starred = shown.starred.then_some(STARRED);
+    let labels = shown.labels.iter().map(String::as_str).filter(|label| *label != STARRED);
+    for label in labels.chain(starred).chain([""]) {
+        put.execute(params![label, id(msgid), thrid, date])?;
+    }
+    Ok(())
+}
+
+/// A message's state: Google's, or what's shown.
+pub(crate) struct Shown {
+    pub seen: bool,
+    pub starred: bool,
+    pub labels: Vec<String>,
+    pub trashed: bool,
+}
+
+impl Shown {
+    pub fn apply(&mut self, action: Action) {
+        match action {
+            Action::Archive => self.labels.retain(|label| label != INBOX),
+            Action::Delete => self.trashed = true,
+            Action::Star(on) => self.starred = on,
+            Action::Read(on) => self.seen = on,
+        }
+    }
+}
+
+/// Changes what Google is known to say about a message.
+pub(crate) fn change_server(db: &Connection, msgid: u64, action: Action) -> Result<()> {
+    let labels: Option<String> = db
+        .prepare_cached("SELECT server_labels FROM messages WHERE msgid = ?1")?
+        .query_row([id(msgid)], |row| row.get(0))
+        .optional()?;
+    let Some(labels) = labels else {
+        return Ok(());
+    };
+    match action {
+        Action::Archive => {
+            let mut labels = from_json(&labels);
+            labels.retain(|label| label != INBOX);
+            db.execute("UPDATE messages SET server_labels = ?2 WHERE msgid = ?1", params![id(msgid), to_json(&labels)])?
+        }
+        Action::Delete => db.execute("UPDATE messages SET server_trashed = 1 WHERE msgid = ?1", [id(msgid)])?,
+        Action::Star(on) => db.execute("UPDATE messages SET server_starred = ?2 WHERE msgid = ?1", params![id(msgid), on])?,
+        Action::Read(on) => db.execute("UPDATE messages SET server_seen = ?2 WHERE msgid = ?1", params![id(msgid), on])?,
+    };
+    Ok(())
+}
+
+fn remove(db: &Connection, msgid: i64) -> Result<()> {
+    for table in ["messages", "views", "bodies", "actions"] {
+        db.prepare_cached(&format!("DELETE FROM {table} WHERE msgid = ?1"))?.execute([msgid])?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn put_headers(&mut self, headers: &[Header]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for header in headers {
+            // A number belongs to one message only, whatever was known before.
+            tx.prepare_cached("UPDATE messages SET uid = NULL WHERE uid = ?1 AND msgid <> ?2")?
+                .execute(params![header.uid, id(header.msgid)])?;
+            tx.prepare_cached(
+                "INSERT INTO messages (msgid, thrid, uid, subject, from_name, from_address, to_whom, date, size,
+                     has_attachment, server_seen, server_starred, server_labels)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT (msgid) DO UPDATE SET thrid = ?2, uid = ?3, subject = ?4, from_name = ?5,
+                     from_address = ?6, to_whom = ?7, date = ?8, size = ?9, has_attachment = ?10,
+                     server_seen = ?11, server_starred = ?12, server_labels = ?13, server_trashed = 0",
+            )?
+            .execute(params![
+                id(header.msgid),
+                id(header.thrid),
+                header.uid,
+                header.subject,
+                header.from_name,
+                header.from_address,
+                header.to,
+                header.date,
+                header.size,
+                header.has_attachment,
+                header.seen,
+                header.starred,
+                to_json(&header.labels),
+            ])?;
+            show(&tx, header.msgid)?;
+        }
+        tx.commit()
+    }
+
+    /// Keeps a message as it was sent, and the first of its text for the list.
+    pub fn put_body(&mut self, msgid: u64, raw: &[u8], snippet: &str) -> Result<()> {
+        let packed = zstd::encode_all(raw, 3).map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+        let tx = self.db.transaction()?;
+        let known = tx.execute(
+            "UPDATE messages SET snippet = ?2, has_body = 1 WHERE msgid = ?1",
+            params![id(msgid), snippet],
+        )?;
+        if known > 0 {
+            tx.execute("INSERT OR REPLACE INTO bodies (msgid, raw) VALUES (?1, ?2)", params![id(msgid), packed])?;
+        }
+        tx.commit()
+    }
+
+    pub fn body(&self, msgid: u64) -> Result<Option<Vec<u8>>> {
+        let packed: Option<Vec<u8>> = self
+            .db
+            .prepare_cached("SELECT raw FROM bodies WHERE msgid = ?1")?
+            .query_row([id(msgid)], |row| row.get(0))
+            .optional()?;
+        packed
+            .map(|packed| zstd::decode_all(packed.as_slice()))
+            .transpose()
+            .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, error.into()))
+    }
+
+    /// What Google says now of a message it had before.
+    pub fn update_flags(&mut self, uid: u32, seen: bool, starred: bool, labels: &[String]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let msgid = tx
+            .prepare_cached(
+                "UPDATE messages SET server_seen = ?2, server_starred = ?3, server_labels = ?4
+                 WHERE uid = ?1 RETURNING msgid",
+            )?
+            .query_row(params![uid, seen, starred, to_json(labels)], |row| read_id(row, 0))
+            .optional()?;
+        if let Some(msgid) = msgid {
+            show(&tx, msgid)?;
+        }
+        tx.commit()
+    }
+
+    /// Forgets messages that are gone from Google.
+    pub fn remove_uids(&mut self, uids: &[u32]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for uid in uids {
+            let msgid = tx
+                .prepare_cached("SELECT msgid FROM messages WHERE uid = ?1")?
+                .query_row([uid], |row| row.get(0))
+                .optional()?;
+            if let Some(msgid) = msgid {
+                remove(&tx, msgid)?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Forgets what wasn't seen again after Google renumbered everything.
+    pub fn remove_without_uid(&mut self) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let gone: Vec<i64> = tx
+            .prepare("SELECT msgid FROM messages WHERE uid IS NULL")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        for msgid in gone {
+            remove(&tx, msgid)?;
+        }
+        tx.commit()
+    }
+
+    /// Every message's number in All Mail, lowest first.
+    pub fn uids(&self) -> Result<Vec<u32>> {
+        self.db
+            .prepare_cached("SELECT uid FROM messages WHERE uid IS NOT NULL ORDER BY uid")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    }
+
+    pub fn uid_of(&self, msgid: u64) -> Result<Option<u32>> {
+        let uid = self
+            .db
+            .prepare_cached("SELECT uid FROM messages WHERE msgid = ?1")?
+            .query_row([id(msgid)], |row| row.get(0))
+            .optional()?;
+        Ok(uid.flatten())
+    }
+
+    /// Messages from `since` on whose body isn't kept, newest first: their ids and numbers.
+    pub fn missing_bodies(&self, since: i64, max_size: u32, limit: u32) -> Result<Vec<(u64, u32)>> {
+        self.db
+            .prepare_cached(
+                "SELECT msgid, uid FROM messages
+                 WHERE has_body = 0 AND date >= ?1 AND size <= ?2 AND uid IS NOT NULL
+                 ORDER BY date DESC LIMIT ?3",
+            )?
+            .query_map(params![since, max_size, limit], |row| Ok((read_id(row, 0)?, row.get(1)?)))?
+            .collect()
+    }
+
+    /// The threads of a view, in order.
+    pub fn thread_ids(&self, view: &View, sort: Sort) -> Result<Vec<u64>> {
+        let way = if sort.descending { "DESC" } else { "ASC" };
+        // Where a query has one MAX, SQLite takes the other columns from that same row.
+        let query = match sort.by {
+            Column::Date => format!(
+                "SELECT thrid, MAX(date) AS newest FROM views WHERE label = ?1
+                 GROUP BY thrid ORDER BY newest {way}, thrid {way}"
+            ),
+            Column::From | Column::Subject => {
+                let by = match sort.by {
+                    Column::From => "CASE from_name WHEN '' THEN from_address ELSE from_name END",
+                    _ => "subject",
+                };
+                format!(
+                    "SELECT thrid, text FROM (
+                         SELECT v.thrid AS thrid, MAX(v.date) AS newest, {by} AS text
+                         FROM views v JOIN messages m ON m.msgid = v.msgid
+                         WHERE v.label = ?1 GROUP BY v.thrid
+                     ) ORDER BY text COLLATE NOCASE {way}, newest DESC"
+                )
+            }
+        };
+        self.db
+            .prepare_cached(&query)?
+            .query_map([view.label()], |row| read_id(row, 0))?
+            .collect()
+    }
+
+    /// The lines of the list for these threads. One that's gone meanwhile is left out.
+    pub fn rows(&self, ids: &[u64]) -> Result<Vec<ThreadRow>> {
+        let mut rows = Vec::with_capacity(ids.len());
+        for &thrid in ids {
+            let messages = self.messages(thrid)?;
+            let Some(newest) = messages.last() else {
+                continue;
+            };
+            let only_sent = messages.iter().all(|message| message.labels.iter().any(|label| label == SENT));
+            let mut names: Vec<&str> = Vec::new();
+            for message in &messages {
+                let name = match (only_sent, message.from_name.as_str()) {
+                    (true, _) => &message.to,
+                    (false, "") => &message.from_address,
+                    (false, name) => name,
+                };
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            let snippet = self
+                .db
+                .prepare_cached("SELECT snippet FROM messages WHERE msgid = ?1")?
+                .query_row([id(newest.msgid)], |row| row.get(0))?;
+            rows.push(ThreadRow {
+                thrid,
+                subject: messages[0].subject.clone(),
+                senders: format!("{}{}", if only_sent { "To: " } else { "" }, names.join(", ")),
+                snippet,
+                date: newest.date,
+                unread: messages.iter().filter(|message| !message.seen).count() as u32,
+                count: messages.len() as u32,
+                starred: messages.iter().any(|message| message.starred),
+                has_attachment: messages.iter().any(|message| message.has_attachment),
+            });
+        }
+        Ok(rows)
+    }
+
+    /// A thread's messages, oldest first.
+    pub fn messages(&self, thrid: u64) -> Result<Vec<Header>> {
+        let mut labels = self
+            .db
+            .prepare_cached("SELECT label FROM views WHERE msgid = ?1 AND label NOT IN ('', '\\Starred') ORDER BY label")?;
+        self.db
+            .prepare_cached(
+                "SELECT m.msgid, m.thrid, IFNULL(uid, 0), subject, from_name, from_address, to_whom, m.date, size,
+                     seen, starred, has_attachment
+                 FROM messages m JOIN views v ON v.label = '' AND v.msgid = m.msgid
+                 WHERE m.thrid = ?1 ORDER BY m.date, m.msgid",
+            )?
+            .query_map([id(thrid)], |row| {
+                Ok(Header {
+                    msgid: read_id(row, 0)?,
+                    thrid: read_id(row, 1)?,
+                    uid: row.get(2)?,
+                    subject: row.get(3)?,
+                    from_name: row.get(4)?,
+                    from_address: row.get(5)?,
+                    to: row.get(6)?,
+                    date: row.get(7)?,
+                    size: row.get(8)?,
+                    seen: row.get(9)?,
+                    starred: row.get(10)?,
+                    has_attachment: row.get(11)?,
+                    labels: labels.query_map([row.get::<_, i64>(0)?], |row| row.get(0))?.collect::<Result<_>>()?,
+                })
+            })?
+            .collect()
+    }
+
+    /// How many threads of a view have something unread in it.
+    pub fn unread(&self, view: &View) -> Result<u32> {
+        self.db
+            .prepare_cached(
+                "SELECT COUNT(DISTINCT v.thrid) FROM messages m JOIN views v ON v.msgid = m.msgid
+                 WHERE m.seen = 0 AND v.label = ?1",
+            )?
+            .query_row([view.label()], |row| row.get(0))
+    }
+
+    /// The user's own labels.
+    pub fn labels(&self) -> Result<Vec<String>> {
+        self.db
+            .prepare_cached(
+                "SELECT DISTINCT label FROM views WHERE label <> '' AND label NOT LIKE '\\%'
+                 ORDER BY label COLLATE NOCASE",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    }
+
+    pub fn state(&self) -> Result<Option<SyncState>> {
+        self.db
+            .query_row("SELECT uidvalidity, modseq, highest_uid, backfilled_to FROM sync", [], |row| {
+                Ok(SyncState {
+                    uidvalidity: row.get(0)?,
+                    modseq: read_id(row, 1)?,
+                    highest_uid: row.get(2)?,
+                    backfilled_to: row.get(3)?,
+                })
+            })
+            .optional()
+    }
+
+    pub fn set_state(&mut self, state: &SyncState) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO sync (only_one, uidvalidity, modseq, highest_uid, backfilled_to)
+             VALUES (1, ?1, ?2, ?3, ?4)",
+            params![state.uidvalidity, id(state.modseq), state.highest_uid, state.backfilled_to],
+        )?;
+        Ok(())
+    }
+
+    /// Google renumbered everything: numbers are forgotten, mail and its bodies aren't.
+    pub fn forget_uids(&mut self) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("UPDATE messages SET uid = NULL", [])?;
+        tx.execute("DELETE FROM sync", [])?;
+        tx.commit()
+    }
+}
