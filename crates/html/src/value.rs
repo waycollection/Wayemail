@@ -104,6 +104,25 @@ impl Color {
         (red * 0.299 + green * 0.587 + blue * 0.114) / 255.
     }
 
+    /// The same color for a dark window: as light as it was dark, on black that isn't quite.
+    pub fn darkened(self) -> Self {
+        let [red, green, blue, alpha] = self.0;
+        let [r, g, b] = [red, green, blue].map(|part| f32::from(part) / 255.);
+        let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+        let light = (most + least) / 2.;
+        let new = 0.11 + (1. - light) * 0.89;
+        // Its hue and how much of it, at the new lightness.
+        let chroma = most - least;
+        let full = 1. - (2. * light - 1.).abs();
+        let saturation = if full > 0.001 { (chroma / full).min(1.) } else { 0. };
+        let wide = saturation * (1. - (2. * new - 1.).abs());
+        let part = |value: f32| {
+            let place = if chroma > 0. { (value - least) / chroma } else { 0. };
+            ((new - wide / 2. + place * wide) * 255.).round().clamp(0., 255.) as u8
+        };
+        Self([part(r), part(g), part(b), alpha])
+    }
+
     /// As HTML's old attributes write them: `red`, `#fff`, or `ffffff`.
     pub fn attribute(text: &str) -> Option<Self> {
         let text = text.trim();
@@ -214,6 +233,14 @@ mod tests {
         assert_eq!(length("calc(100% - 20px)", SCALE), Some(Length { share: 1., pixels: -20. }));
         assert_eq!(length("calc(100%/3 + 1em)", SCALE).unwrap().pixels, 10.);
         assert_eq!(length("calc(1px/0)", SCALE), None);
+    }
+
+    #[test]
+    fn darkened_colors_keep_their_hue() {
+        assert_eq!(Color::rgb(0x000000).darkened(), Color::rgb(0xffffff));
+        assert_eq!(Color::rgb(0xffffff).darkened(), Color::rgb(0x1c1c1c));
+        let [red, green, blue, _] = Color::rgb(0x1155cc).darkened().0;
+        assert!(blue > green && green > red && blue > 220);
     }
 
     #[test]

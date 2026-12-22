@@ -3,6 +3,8 @@
 use crate::{
     fonts,
     held::{Health, Held},
+    html_view::{Body, Fonts, Laid},
+    pictures::Pictures,
     places,
     settings::{self, Layout, Settings},
     thread::{self, Verb},
@@ -10,6 +12,7 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +21,7 @@ use std::{
 };
 use wayemail_auth::{Account, AuthError, ClientFile};
 use wayemail_store::{Column, Folder, Header, Place, Sort, Store, ThreadRow, View};
-use wayemail_sync::{Command, Event, Readable, now, readable};
+use wayemail_sync::{Command, Event, now};
 use waykit::{
     ActiveTheme as _, App, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MotionDurationExt as _, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString,
@@ -73,12 +76,16 @@ pub enum Scope {
 pub struct Opened {
     pub header: Header,
     /// Nothing while it's on its way.
-    pub body: Option<Arc<Readable>>,
+    pub body: Option<Arc<Body>>,
     /// Google couldn't give it.
     pub lacks_body: bool,
     pub unfolded: bool,
     /// A very long text shown whole.
     pub whole: bool,
+    /// Its pictures from the internet were allowed, this once.
+    pub pictures: bool,
+    /// As text only, or not, whatever the setting says.
+    pub as_text: Option<bool>,
 }
 
 /// What's open over the window.
@@ -108,7 +115,7 @@ pub struct Editing {
 }
 
 /// A message, its body if it's here, and whether it couldn't be had.
-type ReadMessage = (Header, Option<Arc<Readable>>, bool);
+type ReadMessage = (Header, Option<Arc<Body>>, bool);
 
 /// What's read of the stores in the background, all at once.
 struct Read {
@@ -137,6 +144,12 @@ pub struct Mail {
     pub cursor: Option<Key>,
     anchor: Option<Key>,
     pub opened: Vec<Opened>,
+    pub pictures: Pictures,
+    pub fonts: Option<Rc<Fonts>>,
+    /// The open messages, laid out.
+    pub laid: HashMap<u64, Laid>,
+    /// A link that goes elsewhere than it says: what it says, and where it goes.
+    pub leaving: Option<(String, String)>,
     reading: bool,
     read_again: bool,
     /// The thread was just opened: it's marked read once it's here.
@@ -198,6 +211,10 @@ impl Mail {
             cursor: None,
             anchor: None,
             opened: Vec::new(),
+            pictures: Pictures::default(),
+            fonts: None,
+            laid: HashMap::new(),
+            leaving: None,
             reading: false,
             read_again: false,
             mark_read: false,
@@ -524,7 +541,7 @@ impl Mail {
         let shown = self.shown_accounts();
         let (view, sort, open) = (self.view.clone(), self.effective_sort(), self.open_key());
         let asked = (self.scope, view.clone(), sort, open, readers.len());
-        let kept: HashMap<u64, Arc<Readable>> = self
+        let kept: HashMap<u64, Arc<Body>> = self
             .opened
             .iter()
             .filter_map(|opened| Some((opened.header.msgid, opened.body.clone()?)))
@@ -590,6 +607,7 @@ impl Mail {
         let Some((account, _)) = self.open_key() else {
             return;
         };
+        self.laid.retain(|msgid, _| messages.iter().any(|(header, ..)| header.msgid == *msgid));
         let first_unread = messages.iter().position(|(header, ..)| !header.seen);
         let newest = messages.len() - 1;
         let before = std::mem::take(&mut self.opened);
@@ -605,6 +623,8 @@ impl Mail {
                         |known| known.unfolded,
                     ),
                     whole: known.is_some_and(|known| known.whole),
+                    pictures: known.is_some_and(|known| known.pictures),
+                    as_text: known.and_then(|known| known.as_text),
                     header,
                     body,
                     lacks_body,
@@ -1210,13 +1230,13 @@ fn read_thread(
     store: &Store,
     folder: Folder,
     thrid: u64,
-    kept: &HashMap<u64, Arc<Readable>>,
+    kept: &HashMap<u64, Arc<Body>>,
 ) -> wayemail_store::Result<Vec<ReadMessage>> {
     let mut messages = Vec::new();
     for header in store.messages(folder, thrid)? {
         let body = match kept.get(&header.msgid) {
             Some(body) => Some(body.clone()),
-            None => store.body(header.msgid)?.map(|raw| Arc::new(readable(&raw))),
+            None => store.body(header.msgid)?.map(|raw| Arc::new(Body::read(&raw))),
         };
         let lacks_body = body.is_none() && store.lacks_body(header.msgid)?;
         messages.push((header, body, lacks_body));
@@ -1275,7 +1295,7 @@ impl Render for Mail {
         let below = self.settings.layout == Layout::ReadingBelow;
         let sidebar = self.sidebar(cx).into_any_element();
         let list = self.list(cx).into_any_element();
-        let reading = self.reading(cx).into_any_element();
+        let reading = self.reading(window, cx).into_any_element();
         let panes = div().flex_1().min_w_0().min_h_0().flex().bg(theme.content).overflow_hidden();
         let panes = if below {
             let height = self.settings.list_height * self.panes_height();
@@ -1307,6 +1327,7 @@ impl Render for Mail {
         )
         .children(self.menu_view(cx))
         .children(self.removing_alert(cx))
+        .children(self.leaving_alert(cx))
         .child(toasts().placement(ToastPlacement::Bottom))
     }
 }

@@ -6362,11 +6362,17 @@ dependencies = [
 name = "wayemail"
 version = "0.0.0"
 dependencies = [
+ "futures",
+ "image",
  "jiff",
+ "palette",
  "serde",
  "tempfile",
  "toml 0.9.12+spec-1.1.0",
+ "ureq",
+ "url",
  "wayemail-auth",
+ "wayemail-html",
  "wayemail-imap",
  "wayemail-store",
  "wayemail-sync",

@@ -40,6 +40,20 @@ fn html_only_becomes_text() {
 }
 
 #[test]
+fn html_comes_with_its_pictures() {
+    let raw = mail_with(
+        "Content-Type: multipart/related; boundary=b",
+        "--b\r\nContent-Type: text/html\r\n\r\n<p>Look <img src=\"cid:pic@1\"></p>\r\n--b\r\nContent-Type: image/png; name=logo.png\r\nContent-ID: <pic@1>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJD\r\n--b--\r\n",
+    );
+    let read = readable(&raw);
+    assert!(read.html.unwrap().contains("cid:pic@1"));
+    assert_eq!(read.inline, [("pic@1".into(), b"ABC".to_vec())]);
+    assert!(read.attachments.is_empty(), "{:?}", read.attachments);
+    // Only text: nothing's made up for it.
+    assert_eq!(readable(&mail_with("Content-Type: text/plain", "a < b")).html, None);
+}
+
+#[test]
 fn broken_charset_still_reads() {
     let mut raw = mail_with("Content-Type: text/plain; charset=no-such-thing", "abc ");
     raw.extend_from_slice(b"\xff\xfe def");

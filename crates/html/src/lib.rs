@@ -60,12 +60,30 @@ pub enum Shape {
 }
 
 /// A message, laid out.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Page {
     pub width: f32,
     pub height: f32,
     pub items: Vec<Item>,
     pub links: Vec<String>,
+    /// What's behind it all.
+    pub background: Color,
+}
+
+impl Page {
+    /// Whether it says nothing of its own about how it looks: only text, on white at most. Most of
+    /// what people write to one another is.
+    pub fn is_plain(&self) -> bool {
+        let white = |color: Color| color.is_clear() || color.brightness() > 0.97;
+        white(self.background)
+            && self.items.iter().all(|item| match &item.shape {
+                Shape::Box { background, gradient, picture, .. } => {
+                    white(*background) && gradient.is_none() && picture.is_none()
+                }
+                Shape::Text { font, .. } => font.color.brightness() < 0.75 && white(font.background),
+                Shape::Picture { .. } => false,
+            })
+    }
 }
 
 /// A message, read once and laid out as often as its room changes.
@@ -90,10 +108,12 @@ impl Message {
     pub fn lay_out(&self, width: f32, dark: bool, font: &Font, measure: &dyn Measure) -> Page {
         let page = Style::page(font.clone(), 1.5);
         let mut builder = Builder { rules: self.sheets.holding(width, dark), page: width, links: Vec::new() };
-        let body = builder.page(&self.document.body, &page);
+        let mut body = builder.page(&self.document.body, &page);
+        // The body's color is the whole page's.
+        let background = std::mem::replace(&mut body.style.background, Color::CLEAR);
         let mut layout = Layout { measure, items: Vec::new() };
         let (width, height) = layout.page(&body, width.max(1.));
-        Page { width, height, items: layout.items, links: builder.links }
+        Page { width, height, items: layout.items, links: builder.links, background }
     }
 
     /// The addresses of the pictures it wants, but for the dots that only tell it was read.

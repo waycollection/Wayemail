@@ -8,12 +8,19 @@ publish.workspace = true
 
 [dependencies]
 wayemail-auth.workspace = true
+wayemail-html.workspace = true
 wayemail-imap.workspace = true
 wayemail-store.workspace = true
 wayemail-sync.workspace = true
 # Without waykit's own font (Onest): Wayemail uses the system's SF Pro, as Wayplorer.
 waykit.workspace = true
+futures = "0.3"
+palette = "0.7"
 jiff = "0.2"
+# How big pictures are, before they're drawn.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+ureq = "3"
+url = "2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 

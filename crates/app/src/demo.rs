@@ -62,6 +62,29 @@ fn store(address: &str) -> std::path::PathBuf {
             store.put_body(100, b"Subject: x\r\n\r\nSaturday looks clear. Which trail are we taking?", "Saturday looks clear. Which trail are we taking?").expect("demo mail");
         }
     }
+    // Mail with looks of its own.
+    for (msgid, from, subject, html) in [
+        (200, "Exam Board", "Profile update", include_str!("../demo/newsletter.html")),
+        (201, "Accounts", "Security alert", include_str!("../demo/alert.html")),
+        (202, "Maya Chen", "Simple formatting", "<div dir=ltr>Hi!<div><br></div><div>I <b>really</b> like <i>this</i> one: <a href='https://example.com/a'>the plan</a>.</div><ul><li>First</li><li>Second</li></ul><blockquote style='margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex'>What you wrote before</blockquote></div>"),
+    ] {
+        let header = Header {
+            msgid,
+            thrid: msgid,
+            uid: msgid as u32,
+            subject: subject.into(),
+            from_name: from.into(),
+            from_address: "news@example.com".into(),
+            to: "me@example.com".into(),
+            date: now - 60 * msgid as i64,
+            size: 100,
+            labels: vec!["\\Inbox".into()],
+            ..Default::default()
+        };
+        store.put_headers(Folder::AllMail, &[header]).expect("demo mail");
+        let raw = format!("Content-Type: text/html; charset=utf-8\r\n\r\n{html}");
+        store.put_body(msgid, raw.as_bytes(), "A message with looks of its own").expect("demo mail");
+    }
     if std::env::var_os("WAYEMAIL_COUNT").is_some() {
         let many = (1000..6000).map(|msgid| Header {
             msgid: msgid.into(),

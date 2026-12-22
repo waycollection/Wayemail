@@ -258,4 +258,35 @@ impl Mail {
                 })),
         )
     }
+
+    /// Asks before a link that says one address and goes to another is opened.
+    pub fn leaving_alert(&self, cx: &mut Context<Self>) -> Option<Alert> {
+        let (shown, address) = self.leaving.clone()?;
+        let this = cx.entity().downgrade();
+        let close = move |cx: &mut App| {
+            this.update(cx, |this, cx| {
+                this.leaving = None;
+                cx.notify();
+            })
+            .ok();
+        };
+        let cancel = close.clone();
+        let short: String = address.chars().take(300).collect();
+        Some(
+            Alert::new("leaving", "This link goes somewhere else")
+                .message(format!("It says {shown}, and opens {short}"))
+                .button(AlertButton::new("Cancel", AlertRole::Cancel, move |_, cx| cancel(cx)))
+                .button(AlertButton::new("Open it", AlertRole::Normal, move |_, cx| {
+                    close(cx);
+                    cx.open_url(&address);
+                })),
+        )
+    }
+
+    /// Whether a message's pictures from the internet are shown without asking.
+    pub fn shows_pictures(&self, opened: &crate::window::Opened) -> bool {
+        opened.pictures
+            || self.settings.pictures == Pictures::Always
+            || self.settings.picture_senders.iter().any(|sender| sender.eq_ignore_ascii_case(&opened.header.from_address))
+    }
 }

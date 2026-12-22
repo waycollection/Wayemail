@@ -1,12 +1,16 @@
 //! The reading pane: the open thread as a conversation, as plain text for now.
 
 use crate::{
-    fonts, format, icons,
+    fonts, format,
+    html_view::addresses,
+    icons,
     settings::Layout,
     window::{HOVER, Mail, Opened, clear},
 };
+use palette::IntoColor as _;
 use waykit::{
-    ActiveTheme as _, Context, FontWeight, IntoElement, MotionDurationExt as _, SharedString,
+    ActiveTheme as _, Context, FontWeight, HighlightStyle, InteractiveText, IntoElement, MotionDurationExt as _, SharedString,
+    StyledText, UnderlineStyle, Window,
     components::{Button, ButtonSize, Spinner, hover_scrollbar},
     div, ease_in_out,
     prelude::*,
@@ -41,7 +45,7 @@ fn first(text: &str, most: usize) -> &str {
 }
 
 impl Mail {
-    pub fn reading(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub fn reading(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let secondary = cx.theme().secondary_label;
         if self.opened.is_empty() {
             let text = match self.selected.len() {
@@ -55,11 +59,11 @@ impl Mail {
         let subject = Some(self.opened[0].header.subject.trim()).filter(|subject| !subject.is_empty());
         let subject = SharedString::from(subject.unwrap_or("No subject").to_owned());
         let now = jiff::Zoned::now();
-        let messages: Vec<_> = self
-            .opened
-            .iter()
-            .enumerate()
-            .map(|(at, opened)| self.message(at, opened, &now, cx).into_any_element())
+        let messages: Vec<_> = (0..self.opened.len())
+            .map(|at| {
+                let opened = self.opened[at].clone();
+                self.message(at, &opened, &now, window, cx).into_any_element()
+            })
             .collect();
         let slim = self.settings.layout == Layout::SlimSidebar;
         div()
@@ -97,7 +101,7 @@ impl Mail {
             .child(hover_scrollbar("reading-bar", &self.reading_scroll, cx))
     }
 
-    fn message(&self, at: usize, opened: &Opened, now: &jiff::Zoned, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn message(&mut self, at: usize, opened: &Opened, now: &jiff::Zoned, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (secondary, hover, raised) = (theme.secondary_label, theme.control_hover, theme.raised);
         let header = &opened.header;
@@ -121,7 +125,7 @@ impl Mail {
         let card = div().rounded(px(12.)).rounded_smoothing(1.).bg(raised);
         let dated = div().flex_none().text_size(px(12.)).text_color(secondary).child(date);
         if !opened.unfolded {
-            let snippet = opened.body.as_ref().map(|body| wayemail_sync::snippet(&body.text)).unwrap_or_default();
+            let snippet = opened.body.as_ref().map(|body| wayemail_sync::snippet(&body.readable.text)).unwrap_or_default();
             return card
                 .id(("message", header.msgid))
                 .flex()
@@ -173,38 +177,91 @@ impl Mail {
                     .child(div().truncate().text_size(px(12.)).text_color(secondary).child(to)),
             )
             .child(dated);
-        let text = |text: SharedString| div().text_size(px(14.)).line_height(px(21.)).text_selectable(true).child(text);
         let quiet = |text: &'static str| div().text_color(secondary).child(text);
+        let as_text = opened.as_text.unwrap_or(self.settings.plain);
+        let laid = if as_text { None } else { self.lay_out(opened, window, cx) };
+        let mut blocked = false;
         let body = match &opened.body {
-            None if opened.lacks_body => quiet("Gmail couldn't give this message's text"),
+            None if opened.lacks_body => quiet("Gmail couldn't give this message's text").px_4(),
             None => div()
+                .px_4()
                 .flex()
                 .items_center()
                 .gap_2()
                 .child(Spinner::new(("body", header.msgid)).size(ButtonSize::Mini))
                 .child(quiet("Getting this message")),
-            Some(body) if body.text.is_empty() => quiet("This message has no text"),
-            Some(body) if opened.whole || body.text.len() <= LONG => text(body.text.clone().into()),
-            Some(body) => div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap_3()
-                .child(text(first(&body.text, LONG).to_owned().into()))
-                .child(Button::new(("whole", header.msgid), "Show the whole message").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if let Some(opened) = this.opened.get_mut(at) {
-                            opened.whole = true;
-                            cx.notify();
-                        }
-                    },
-                ))),
+            Some(_) if let Some((page, plain, waits)) = laid => {
+                blocked = waits;
+                let ours = plain || self.settings.darken;
+                let wide = page.width > self.message_width() + 1.;
+                let page = self.page(&page, opened, ours, cx);
+                // As it was made: on a light page, unless it's made for dark ones or says nothing.
+                let light = !ours && !opened.body.as_ref().is_some_and(|body| body.message.as_ref().is_some_and(|message| message.knows_dark()));
+                let page = div()
+                    .id(("page", header.msgid))
+                    .w_full()
+                    .when(wide, |this| this.overflow_x_scroll())
+                    .when(light, |this| this.bg(rgb(0xff_ff_ff)).rounded(px(8.)).rounded_smoothing(1.).overflow_hidden())
+                    .child(page);
+                div().child(page)
+            }
+            Some(body) if body.readable.text.is_empty() => quiet("This message has no text").px_4(),
+            Some(body) => {
+                let shown = &body.readable.text;
+                let whole = opened.whole || shown.len() <= LONG;
+                let part = if whole { shown.as_str() } else { first(shown, LONG) };
+                div()
+                    .px_4()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_3()
+                    .child(self.plain_text(header.msgid, part, cx))
+                    .when(!whole, |this| {
+                        this.child(Button::new(("whole", header.msgid), "Show the whole message").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if let Some(opened) = this.opened.get_mut(at) {
+                                    opened.whole = true;
+                                    cx.notify();
+                                }
+                            },
+                        )))
+                    })
+            }
         };
-        let attachments = opened.body.as_ref().map(|body| body.attachments.clone()).unwrap_or_default();
-        card.id(("message", header.msgid)).flex().flex_col().gap_3().px_4().py(px(14.)).child(head).child(body).when(
+        let sender = header.from_address.clone();
+        let banner = blocked.then(|| {
+            div()
+                .mx_4()
+                .px_3()
+                .py_1p5()
+                .rounded(px(9.))
+                .rounded_smoothing(1.)
+                .bg(theme.control)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w(px(160.)).child("Pictures from the internet aren't shown"))
+                .child(Button::new(("pictures-once", header.msgid), "Show").on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(opened) = this.opened.get_mut(at) {
+                        opened.pictures = true;
+                        cx.notify();
+                    }
+                })))
+                .child(Button::new(("pictures-always", header.msgid), "Always from this sender").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.settings.picture_senders.push(sender.clone());
+                        this.save_settings(cx);
+                        cx.notify();
+                    },
+                )))
+        });
+        let attachments = opened.body.as_ref().map(|body| body.readable.attachments.clone()).unwrap_or_default();
+        card.id(("message", header.msgid)).flex().flex_col().gap_3().py(px(14.)).child(head.mx_4()).children(banner).child(body).when(
             !attachments.is_empty(),
             |this| {
-                this.child(div().flex().flex_wrap().gap_2().children(attachments.into_iter().map(|(name, size)| {
+                this.child(div().px_4().flex().flex_wrap().gap_2().children(attachments.into_iter().map(|(name, size)| {
                     div()
                         .flex()
                         .items_center()
@@ -224,6 +281,29 @@ impl Mail {
                         )
                 })))
             },
+        )
+    }
+}
+
+impl Mail {
+    /// A message that's only text, the addresses in it as links.
+    fn plain_text(&self, msgid: u64, text: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let accent: waykit::Hsla = cx.theme().accent_hover.into_color();
+        let links = addresses(text);
+        let style = HighlightStyle {
+            color: Some(accent),
+            underline: Some(UnderlineStyle { thickness: px(1.), color: Some(accent), ..Default::default() }),
+            ..Default::default()
+        };
+        let goes: Vec<String> = links.iter().map(|range| text[range.clone()].to_owned()).collect();
+        let shown = StyledText::new(text.to_owned()).with_highlights(links.iter().cloned().map(|range| (range, style)));
+        let this = cx.entity().downgrade();
+        div().max_w_full().text_size(px(14.)).line_height(px(21.)).text_selectable(true).child(
+            InteractiveText::new(("text", msgid), shown).on_click(links, move |at, _, cx| {
+                if let Some(address) = goes.get(at) {
+                    this.update(cx, |this, cx| this.follow(address, "", cx)).ok();
+                }
+            }),
         )
     }
 }

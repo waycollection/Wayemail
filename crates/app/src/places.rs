@@ -27,6 +27,11 @@ pub fn crash_log() -> PathBuf {
     base("XDG_CACHE_HOME", ".cache").join("crash.log")
 }
 
+/// What can be made or got again.
+pub fn cache(what: &str) -> PathBuf {
+    base("XDG_CACHE_HOME", ".cache").join(what)
+}
+
 /// What the graphics driver made of the window's shaders.
 pub fn shaders() -> PathBuf {
     base("XDG_CACHE_HOME", ".cache").join("shaders")
