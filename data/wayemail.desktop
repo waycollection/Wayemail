@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Wayemail
+GenericName=Email Client
+Comment=Your Gmail, natively
+Keywords=mail;email;gmail;inbox;
+Exec=wayemail
+Icon=wayemail
+Terminal=false
+Categories=Network;Email;
+StartupWMClass=wayemail
