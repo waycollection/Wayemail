@@ -398,3 +398,12 @@ fn a_newer_draft_takes_the_place_of_the_one_before() {
     // Renumbered: nobody else's is taken away.
     client.remove_draft((7, 12)).unwrap();
 }
+
+#[test]
+fn searching_at_gmail_in_any_script() {
+    let mut client = opened(&[
+        ("UID SEARCH CHARSET UTF-8 X-GM-RAW {13}", "+ go ahead\r\n"),
+        ("from:قهوة", "* SEARCH 5 9\r\nw3 OK SEARCH completed (Success)\r\n"),
+    ]);
+    assert_eq!(client.search(Folder::AllMail, "from:قهوة").unwrap(), [5, 9]);
+}

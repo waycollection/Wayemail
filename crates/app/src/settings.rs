@@ -59,6 +59,17 @@ choice! {
     }
 }
 
+choice! {
+    /// What of the inbox is listed.
+    Filter {
+        #[default]
+        Everything = "everything", "All";
+        People = "people", "People";
+        Newsletters = "newsletters", "Newsletters";
+        Unread = "unread", "Unread";
+    }
+}
+
 /// The colors accounts are told apart by, Apple's for the dark appearance.
 pub const COLORS: [u32; 8] =
     [0x4c_9a_ff, 0xff_9f_0a, 0x30_d1_58, 0xff_37_5f, 0xbf_5a_f2, 0x64_d2_ff, 0xff_d6_0a, 0xac_8e_68];
@@ -87,6 +98,7 @@ impl Account {
 pub struct Settings {
     pub accounts: Vec<Account>,
     pub layout: Layout,
+    pub filter: Filter,
     pub zoom: f32,
     pub sidebar_width: f32,
     pub list_width: f32,
@@ -114,6 +126,7 @@ impl Default for Settings {
         Self {
             accounts: Vec::new(),
             layout: Layout::default(),
+            filter: Filter::default(),
             zoom: 1.,
             sidebar_width: 210.,
             list_width: 340.,
@@ -165,6 +178,7 @@ impl Settings {
         Self {
             accounts,
             layout: Layout::read(&table, "layout"),
+            filter: Filter::read(&table, "filter"),
             zoom: number("zoom", new.zoom, 0.5, 3.),
             sidebar_width: number("sidebar_width", new.sidebar_width, SIDEBAR.0, SIDEBAR.1),
             list_width: number("list_width", new.list_width, LIST.0, LIST.1),
@@ -186,6 +200,7 @@ impl Settings {
         // As it reads best, without the noise of a 32-bit number in 64 bits.
         let number = |number: f32| Value::Float((f64::from(number) * 100.).round() / 100.);
         put("layout", self.layout.key().into());
+        put("filter", self.filter.key().into());
         put("zoom", number(self.zoom));
         put("sidebar_width", number(self.sidebar_width));
         put("list_width", number(self.list_width));

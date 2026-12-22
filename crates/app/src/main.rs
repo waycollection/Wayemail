@@ -1,5 +1,7 @@
 //! Wayemail: Gmail, natively.
 
+mod attached;
+mod composer;
 #[cfg(debug_assertions)]
 mod demo;
 mod fonts;

@@ -464,6 +464,9 @@ impl Mail {
             self.leaving = Some((shown.trim().to_owned(), address.to_owned()));
             return cx.notify();
         }
+        if let Some((to, subject, text)) = crate::composer::mailto(address) {
+            return self.write_with(to, subject, text, cx);
+        }
         cx.open_url(address);
     }
 }

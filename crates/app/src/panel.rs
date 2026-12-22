@@ -198,7 +198,7 @@ impl Mail {
             .child(label("Signature"))
             .child(editing.signature.clone())
             .child(div().flex().pt_1().child(
-                Button::new("remove-account", "Remove account").style(ButtonStyle::Destructive).size(ButtonSize::Regular).on_click(
+                Button::new("remove-account", "Log out").style(ButtonStyle::Destructive).size(ButtonSize::Regular).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.removing = Some(removed.clone());
                         cx.notify();
@@ -243,8 +243,8 @@ impl Mail {
         let cancel = this.clone();
         let name = settings_name(&self.settings, &address);
         Some(
-            Alert::new("removing", format!("Remove {name}?"))
-                .message("Its mail is deleted from this computer and Wayemail's access to it is taken away. Nothing changes at Gmail. What isn't sent yet is lost.")
+            Alert::new("removing", format!("Log out of {name}?"))
+                .message("Only here in Wayemail: you stay signed in to Google everywhere else, and your mail at Gmail stays as it is. The copy kept on this computer is deleted, and anything not sent yet is lost.")
                 .button(AlertButton::new("Cancel", AlertRole::Cancel, move |_, cx| {
                     cancel
                         .update(cx, |this, cx| {
@@ -253,7 +253,7 @@ impl Mail {
                         })
                         .ok();
                 }))
-                .button(AlertButton::new("Remove", AlertRole::Destructive, move |_, cx| {
+                .button(AlertButton::new("Log out", AlertRole::Destructive, move |_, cx| {
                     this.update(cx, |this, cx| this.remove_account(&address, cx)).ok();
                 })),
         )

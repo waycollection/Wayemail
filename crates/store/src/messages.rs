@@ -33,7 +33,7 @@ fn folder(number: i64) -> Folder {
 
 impl View {
     /// What the view is called in the `views` table.
-    fn label(&self) -> &str {
+    pub(crate) fn label(&self) -> &str {
         match self {
             Self::Inbox => INBOX,
             Self::Starred => STARRED,
@@ -369,6 +369,26 @@ impl Store {
             .prepare_cached("SELECT uid FROM messages WHERE folder = ?1 AND uid IS NOT NULL ORDER BY uid")?
             .query_map([number(folder)], |row| row.get(0))?
             .collect()
+    }
+
+    /// The threads of messages by their numbers in a folder, newest first.
+    pub fn threads_of(&self, folder: Folder, uids: &[u32]) -> Result<Vec<Place>> {
+        let mut places: Vec<Place> = Vec::new();
+        for uid in uids {
+            let found = self
+                .db
+                .prepare_cached("SELECT thrid, date FROM messages WHERE folder = ?1 AND uid = ?2")?
+                .query_row(params![number(folder), uid], |row| Ok(Place { thrid: read_id(row, 0)?, date: row.get(1)?, text: String::new() }))
+                .optional()?;
+            if let Some(found) = found {
+                match places.iter_mut().find(|place| place.thrid == found.thrid) {
+                    Some(place) => place.date = place.date.max(found.date),
+                    None => places.push(found),
+                }
+            }
+        }
+        places.sort_by_key(|place| std::cmp::Reverse(place.date));
+        Ok(places)
     }
 
     /// Where Google has a message, if that's known.

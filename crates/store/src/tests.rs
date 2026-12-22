@@ -531,6 +531,8 @@ fn what_is_worked_out_shows_in_the_list() {
     store.set_summary(1, Some("Asks for the plan"), Some(777)).unwrap();
     let row = &store.rows(Folder::AllMail, &[1]).unwrap()[0];
     assert_eq!((row.summary.as_str(), row.deadline, row.reason.as_str()), ("Asks for the plan", Some(777), "You often reply"));
+    assert_eq!(store.top(&View::Inbox, 0).unwrap(), [1]);
+    assert!(store.top(&View::Inbox, 101).unwrap().is_empty());
     // What the user does has it looked at again.
     store.habit("1@example.com", Habit::Deleted).unwrap();
     assert_eq!(store.unsorted("me@x", 9).unwrap().len(), 1);

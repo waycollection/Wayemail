@@ -1,6 +1,7 @@
 //! The list of threads: tall rows, or one line each under columns.
 
 use crate::{
+    settings::Filter,
     format,
     held::{Health, settings_of},
     icons,
@@ -13,16 +14,20 @@ use wayemail_store::{Column, ThreadRow};
 use waykit::{
     ActiveTheme as _, AnyElement, ClickEvent, Context, FontWeight, IntoElement, MotionDurationExt as _, MouseButton, MouseDownEvent,
     SharedString,
-    components::{Button, ButtonSize, ButtonStyle},
+    components::{Button, ButtonSize, ButtonStyle, SegmentedControl},
     div, ease_in_out, prelude::*, px, rgb, scrollbar, svg, uniform_list,
 };
 
 /// Apple's yellow, for the dark appearance.
 const YELLOW: u32 = 0xff_d6_0a;
+/// And its orange.
+const ORANGE: u32 = 0xff_9f_0a;
 
 /// A one-line row, as Wayplorer's Details.
 const ROW: f32 = 26.;
-const TALL_ROW: f32 = 74.;
+const TALL_ROW: f32 = 76.;
+/// Between two of them.
+const GAP: f32 = 5.;
 const FROM: f32 = 170.;
 const DATE: f32 = 96.;
 
@@ -80,7 +85,35 @@ impl Mail {
         });
         let handle = self.list_scroll.0.borrow().base_handle.clone();
         let (thumb, thumb_active) = (theme.scroll_thumb, theme.scroll_thumb_active);
-        div().size_full().flex().flex_col().child(top).child(
+        // What's listed of the inbox: everything, or without what's sent to many at once.
+        let filters = (self.view == wayemail_store::View::Inbox && self.search.is_none()).then(|| {
+            let this = cx.entity().downgrade();
+            let all = Filter::ALL;
+            let picked = all.iter().position(|filter| *filter == self.settings.filter).unwrap_or(0);
+            let room = if columns { 420. } else { self.list_width() - 22. };
+            div().flex_none().px(px(10.)).pb_2().when(columns, |this| this.pt_1p5()).child(
+                SegmentedControl::new("filter", all.iter().map(|filter| filter.name()), picked)
+                    .size(ButtonSize::Small)
+                    .segment_width(room.min(460.) / all.len() as f32)
+                    .label("Show")
+                    .on_pick(move |at, _, cx| {
+                        this.update(cx, |this, cx| this.set_filter(all[at], cx)).ok();
+                    }),
+            )
+        });
+        // Text of mail older than what's kept is only at Gmail.
+        let more_there = self.search.as_ref().map(|search| {
+            let waits = search.asked && search.gmail.len() < self.shown_accounts().len();
+            let text = match (search.asked, waits) {
+                (false, _) => "Search all of Gmail",
+                (true, true) => "Gmail is looking",
+                _ => "That's all Gmail found",
+            };
+            div().flex_none().px_4().pb_2().flex().child(
+                Button::new("search-gmail", text).size(ButtonSize::Small).disabled(search.asked).on_click(cx.listener(|this, _, _, cx| this.search_gmail(cx))),
+            )
+        });
+        div().size_full().flex().flex_col().child(top).children(filters).children(more_there).child(
             div()
                 .relative()
                 .group("list-bar")
@@ -191,6 +224,21 @@ impl Mail {
         let from = or(&row.senders, "Unknown sender");
         let from = if row.count > 1 { format!("{from} ({})", row.count).into() } else { from };
         let subject = or(&row.subject, "No subject");
+        // What matters is shown as it was sent. Of the rest, what it comes to, over its subject.
+        let top = self.top.contains(&key);
+        let matters = top || row.priority >= wayemail_sync::IMPORTANT;
+        let (title, about) = match (row.summary.as_str(), matters) {
+            ("", _) => (subject.clone(), SharedString::from(row.snippet.clone())),
+            (summary, true) => (subject.clone(), summary.to_owned().into()),
+            (summary, false) => (SharedString::from(summary.to_owned()), subject.clone()),
+        };
+        let mark = matters.then(|| {
+            let why = if row.reason.is_empty() { "It looks important".to_owned() } else { format!("Important: {}", row.reason) };
+            tip(div().id(SharedString::from(format!("top-{id}"))), why, None)
+                .flex_none()
+                .child(svg().data(icons::IMPORTANT).size(px(14.)).text_color(if selected { theme.on_accent } else { rgb(ORANGE) }))
+        });
+        let due = row.deadline.filter(|due| *due > wayemail_sync::now()).map(|due| format!("By {}", format::date(due, now)));
         let date = format::date(row.date, now);
         let clip = row
             .has_attachment
@@ -208,6 +256,7 @@ impl Mail {
                     }))
             })
         };
+        let raised = theme.raised;
         let line = div()
             .id(SharedString::from(format!("thread-{id}")))
             .w_full()
@@ -216,7 +265,8 @@ impl Mail {
             .rounded_smoothing(1.)
             .when(selected, |this| this.bg(accent).text_color(theme.on_accent))
             .when(!selected, |this| {
-                this.bg(clear(hover))
+                // Cards of their own, with a gap between them.
+                this.bg(if columns { clear(hover) } else { raised })
                     .hover_style(move |style| style.bg(hover))
                     .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
             })
@@ -237,7 +287,7 @@ impl Mail {
                     cx.notify();
                 }),
             );
-        if columns {
+        let line = if columns {
             line.h(px(ROW))
                 .line_height(px(22.))
                 .flex()
@@ -247,6 +297,7 @@ impl Mail {
                 .children(whose)
                 .children(star(14., true))
                 .child(div().flex_none().w(px(FROM)).truncate().font_weight(weight).child(from))
+                .children(mark)
                 .child(div().flex_1().min_w_0().truncate().font_weight(weight).child(subject))
                 .children(clip)
                 .child(div().flex_none().w(px(DATE)).text_right().text_size(px(12.)).text_color(secondary).child(date))
@@ -265,13 +316,17 @@ impl Mail {
                         .items_center()
                         .gap_1p5()
                         .children(whose)
+                        .children(mark)
                         .child(div().flex_1().min_w_0().truncate().font_weight(weight).child(from))
+                        .children(due.map(|due| div().flex_none().text_size(px(11.)).text_color(if selected { theme.on_accent } else { rgb(ORANGE) }).child(due)))
                         .children(star(13., false))
                         .children(clip)
                         .child(div().flex_none().text_size(px(12.)).text_color(secondary).child(date)),
                 )
-                .child(div().h(px(22.)).truncate().font_weight(weight).child(subject))
-                .child(div().h(px(22.)).truncate().text_size(px(12.)).text_color(secondary).child(SharedString::from(row.snippet.clone())))
-        }
+                .child(div().h(px(22.)).truncate().font_weight(weight).child(title))
+                .child(div().h(px(22.)).truncate().text_size(px(12.)).text_color(secondary).child(about))
+        };
+        // The gap is the row's own, as all rows are as tall as one another.
+        div().when(!columns, |this| this.pb(px(GAP))).child(line)
     }
 }

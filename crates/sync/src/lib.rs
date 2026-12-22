@@ -13,7 +13,7 @@ pub use worker::{Command, Worker, connect, start};
 
 use std::time::SystemTime;
 use wayemail_imap::ImapError;
-use wayemail_store::Header;
+use wayemail_store::{Header, Place};
 
 /// What the window is told.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub enum Event {
     NoKeyring,
     /// Google wouldn't do something, and it was undone here.
     ActionRefused { msgid: u64, why: String },
+    /// What Gmail found for a search.
+    Found { words: String, threads: Vec<Place> },
     /// A message was sent.
     Sent,
     /// A message can't be sent as it is, and waits to be seen to.

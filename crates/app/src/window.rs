@@ -1,6 +1,7 @@
 //! The window: what it knows, what it does, and how its parts are arranged.
 
 use crate::{
+    composer::Answer,
     fonts,
     held::{Health, Held},
     html_view::{Body, Fonts, Laid},
@@ -20,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wayemail_auth::{Account, AuthError, ClientFile};
-use wayemail_store::{Column, Folder, Header, Place, Sort, Store, ThreadRow, View};
+use wayemail_store::{Column, Filter, Folder, Habit, Header, Place, Query, Sort, Store, ThreadRow, View};
 use wayemail_sync::{Command, Event, now};
 use waykit::{
     ActiveTheme as _, App, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MotionDurationExt as _, MouseButton,
@@ -48,6 +49,9 @@ const ZOOMS: [f32; 9] = [0.67, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2.];
 
 /// The strip a pane is resized by.
 pub const EDGE: f32 = 5.;
+
+/// How long mail that matters stays on top while it isn't read, in seconds.
+const TOP_FOR: i64 = 14 * 24 * 60 * 60;
 
 /// More conversations than this are done something to in the background.
 const MANY: usize = 100;
@@ -96,6 +100,8 @@ pub enum Panel {
     Snooze,
     /// What's done to the whole list.
     List,
+    /// Whose mail is shown, and whose could be.
+    Accounts,
     /// The right-click menu of the selection.
     Menu(Point<Pixels>),
 }
@@ -123,6 +129,7 @@ struct Read {
     /// For each account.
     counts: Vec<(HashMap<View, u32>, Vec<String>)>,
     opened: Option<Vec<ReadMessage>>,
+    top: HashSet<Key>,
 }
 
 pub struct Mail {
@@ -136,6 +143,8 @@ pub struct Mail {
     pub view: View,
     pub sort: Sort,
     pub threads: Vec<Key>,
+    /// Those that go first, as they matter most.
+    pub top: HashSet<Key>,
     pub rows: HashMap<Key, ThreadRow>,
     /// The first list was read: an empty one really is empty.
     pub listed: bool,
@@ -163,9 +172,14 @@ pub struct Mail {
     /// The account asked about removing.
     pub removing: Option<String>,
     pub new_label: Entity<TextArea>,
+    pub search_field: Entity<TextArea>,
+    pub search: Option<Search>,
     pub resizing: Option<(Resize, f32, f32)>,
     /// What can still be undone, the last last.
     undo: Vec<Undo>,
+    /// For pictures: a composer opens by itself.
+    #[cfg(debug_assertions)]
+    composing: bool,
     pub focus: FocusHandle,
     pub list_scroll: UniformListScrollHandle,
     pub sidebar_scroll: ScrollHandle,
@@ -173,6 +187,14 @@ pub struct Mail {
     pub panel_scroll: ScrollHandle,
     pub width: f32,
     pub height: f32,
+}
+
+/// What's looked for.
+pub struct Search {
+    pub typed: String,
+    /// What Gmail found besides, by account, and whether it's still looking.
+    pub gmail: HashMap<usize, Vec<Place>>,
+    pub asked: bool,
 }
 
 /// Actions still waiting, by account, or a thread snoozed.
@@ -195,6 +217,15 @@ impl Mail {
             }
         })
         .detach();
+        let search_field = cx.new(|cx| TextArea::single_line(cx).placeholder("Search mail"));
+        cx.subscribe(&search_field, |this, field, event: &waykit::components::TextAreaEvent, cx| {
+            let typed = field.read(cx).text(cx);
+            match event {
+                waykit::components::TextAreaEvent::Submitted(_) => this.search_gmail(cx),
+                _ => this.look_for(typed, cx),
+            }
+        })
+        .detach();
         let mut this = Self {
             settings: Settings::read(&places::settings()),
             stage: Stage::SignedOut { why: None },
@@ -205,6 +236,7 @@ impl Mail {
             view: View::Inbox,
             sort: Sort::default(),
             threads: Vec::new(),
+            top: HashSet::new(),
             rows: HashMap::new(),
             listed: false,
             selected: HashSet::new(),
@@ -224,8 +256,12 @@ impl Mail {
             editing: None,
             removing: None,
             new_label,
+            search_field,
+            search: None,
             resizing: None,
             undo: Vec::new(),
+            #[cfg(debug_assertions)]
+            composing: false,
             focus: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
@@ -245,6 +281,14 @@ impl Mail {
             this.scope_at_first();
             #[cfg(debug_assertions)]
             this.show_for_picture();
+            #[cfg(debug_assertions)]
+            if this.composing {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(900)).await;
+                    this.update(cx, |this, cx| this.answer_last(Answer::All, cx)).ok();
+                })
+                .detach();
+            }
             this.read(cx);
         } else {
             this.begin(cx);
@@ -273,7 +317,12 @@ impl Mail {
                 "labels" => self.panel = Some(Panel::Labels),
                 "snooze" => self.panel = Some(Panel::Snooze),
                 "list" => self.panel = Some(Panel::List),
+                "accounts" => self.panel = Some(Panel::Accounts),
+                "search" => {
+                    self.search = Some(Search { typed: "from:omar".into(), gmail: HashMap::new(), asked: false });
+                }
                 "menu" => self.panel = Some(Panel::Menu(point(px(320.), px(200.)))),
+                "compose" => self.composing = true,
                 "progress" => self.held[0].health = Health::First { done: 4653, total: 10855 },
                 "offline" => self.held[0].health = Health::Offline,
                 "again" => self.held[0].health = Health::SignInAgain,
@@ -427,8 +476,8 @@ impl Mail {
         cx.notify();
     }
 
-    /// Takes an account out: Google forgets Wayemail, the keyring its token, and this computer
-    /// its mail.
+    /// Logs an account out of Wayemail, and nowhere else: its token leaves the keyring, and its mail
+    /// this computer. Google and every other app stay as they are.
     pub fn remove_account(&mut self, address: &str, cx: &mut Context<Self>) {
         self.removing = None;
         self.editing = None;
@@ -446,10 +495,7 @@ impl Mail {
         let account = Account { address: address.to_owned() };
         let file = places::mail(address);
         let done = cx.background_executor().spawn(async move {
-            if let Ok(Some(token)) = wayemail_auth::load(&account) {
-                wayemail_auth::revoke(&token).map_err(|_| "Google couldn't be told. Take Wayemail's access away at myaccount.google.com/permissions")?;
-            }
-            wayemail_auth::forget(&account).ok();
+            let forgotten = wayemail_auth::forget(&account);
             // The sync may still be on its last command.
             std::thread::sleep(Duration::from_millis(300));
             if let Ok(file) = file {
@@ -459,13 +505,13 @@ impl Mail {
                     std::fs::remove_file(name).ok();
                 }
             }
-            Ok::<(), &str>(())
+            forgotten.map_err(|_| "The keyring is locked, so the sign-in is still in it")
         });
         cx.spawn(async move |_, cx| {
             let result = done.await;
             cx.update(|cx| {
                 cx.show_toast(match result {
-                    Ok(()) => Toast::new("Account removed").kind(ToastKind::Success),
+                    Ok(()) => Toast::new("Logged out").kind(ToastKind::Success),
                     Err(why) => Toast::new(why).kind(ToastKind::Warning).stays(Duration::from_secs(12)),
                 });
             });
@@ -489,6 +535,23 @@ impl Mail {
             for event in self.held[at].listen() {
                 match event {
                     Event::Changed => changed = true,
+                    Event::Found { words, threads } => {
+                        if let Some(search) = self.search.as_mut().filter(|search| search.typed.trim() == words) {
+                            search.gmail.insert(at, threads);
+                            changed = true;
+                        }
+                    }
+                    Event::NotSent { id, why } => {
+                        let (this, account) = (cx.entity().downgrade(), self.held[at].address.clone());
+                        cx.show_toast(
+                            Toast::new(format!("A message couldn't be sent: {why}"))
+                                .kind(ToastKind::Error)
+                                .stays(Duration::from_secs(60))
+                                .action("Edit", move |_, cx| {
+                                    this.update(cx, |this, cx| this.call_back(&account, id, cx)).ok();
+                                }),
+                        );
+                    }
                     Event::ActionRefused { why, .. } => {
                         cx.show_toast(Toast::new(format!("Gmail didn't do that: {why}")).kind(ToastKind::Warning));
                     }
@@ -540,7 +603,20 @@ impl Mail {
         let readers: Vec<_> = self.held.iter().map(|held| held.reader.clone()).collect();
         let shown = self.shown_accounts();
         let (view, sort, open) = (self.view.clone(), self.effective_sort(), self.open_key());
-        let asked = (self.scope, view.clone(), sort, open, readers.len());
+        let filter = if view == View::Inbox { self.settings.filter } else { crate::settings::Filter::Everything };
+        let kept_filter = match filter {
+            crate::settings::Filter::Everything => Filter::Everything,
+            crate::settings::Filter::People => Filter::NoSubscriptions,
+            crate::settings::Filter::Newsletters => Filter::OnlySubscriptions,
+            crate::settings::Filter::Unread => Filter::Unread,
+        };
+        let zone = jiff::Zoned::now().offset().seconds();
+        let query = self.search.as_ref().map(|search| Query::read(&search.typed, now(), i64::from(zone)));
+        let gmail = self.search.as_ref().map(|search| search.gmail.clone()).unwrap_or_default();
+        let sorting = self.settings.sorting && view == View::Inbox && sort.by == Column::Date && sort.descending;
+        let folder = self.folder();
+        let looked = self.search.as_ref().map(|search| (search.typed.clone(), search.gmail.len()));
+        let asked = (self.scope, view.clone(), sort, open, readers.len(), filter, looked);
         let kept: HashMap<u64, Arc<Body>> = self
             .opened
             .iter()
@@ -551,24 +627,47 @@ impl Mail {
                 .background_executor()
                 .spawn(async move {
                     let (mut lists, mut counts, mut opened) = (Vec::new(), Vec::new(), None);
+                    let mut top: HashSet<Key> = HashSet::new();
                     for (at, reader) in readers.iter().enumerate() {
                         let store = reader.lock().unwrap_or_else(PoisonError::into_inner);
                         counts.push((store.unread_by_view()?, store.labels()?));
                         if shown.contains(&at) {
-                            lists.push((at, store.list(&view, sort)?));
+                            let mut list = match &query {
+                                Some(query) => store.search(query, 2000)?,
+                                None => store.list(&view, sort, kept_filter)?,
+                            };
+                            // What only Gmail found, among the rest by date.
+                            for place in gmail.get(&at).into_iter().flatten() {
+                                if !list.iter().any(|known| known.thrid == place.thrid) {
+                                    list.push(place.clone());
+                                }
+                            }
+                            if !gmail.is_empty() {
+                                list.sort_by_key(|place| std::cmp::Reverse(place.date));
+                            }
+                            if sorting && query.is_none() {
+                                top.extend(store.top(&view, now() - TOP_FOR)?.into_iter().map(|thrid| (at, thrid)));
+                            }
+                            lists.push((at, list));
                         }
                         if let Some((account, thrid)) = open
                             && account == at
                         {
-                            opened = Some(read_thread(&store, view.folder(), thrid, &kept)?);
+                            opened = Some(read_thread(&store, folder, thrid, &kept)?);
                         }
                     }
-                    Ok::<_, wayemail_store::Error>(Read { threads: merge(lists, sort), counts, opened })
+                    let mut threads = merge(lists, sort);
+                    // What matters most and wasn't seen yet goes first, each part still in order.
+                    threads.sort_by_key(|key| !top.contains(key));
+                    Ok::<_, wayemail_store::Error>(Read { threads, counts, opened, top })
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.reading = false;
-                let current = asked == (this.scope, this.view.clone(), this.effective_sort(), this.open_key(), this.held.len());
+                let looked = this.search.as_ref().map(|search| (search.typed.clone(), search.gmail.len()));
+                let filter = if this.view == View::Inbox { this.settings.filter } else { crate::settings::Filter::Everything };
+                let current =
+                    asked == (this.scope, this.view.clone(), this.effective_sort(), this.open_key(), this.held.len(), filter, looked);
                 this.unreadable = None;
                 match read {
                     Ok(read) if current => this.show(read, cx),
@@ -587,6 +686,7 @@ impl Mail {
 
     fn show(&mut self, read: Read, cx: &mut Context<Self>) {
         self.threads = read.threads;
+        self.top = read.top;
         for (held, (unread, labels)) in self.held.iter_mut().zip(read.counts) {
             (held.unread, held.labels) = (unread, labels);
         }
@@ -647,10 +747,64 @@ impl Mail {
         if self.settings.layout == Layout::ReadingBelow { self.sort } else { Sort::default() }
     }
 
+    /// The folder what's listed is in.
+    pub fn folder(&self) -> Folder {
+        match &self.search {
+            Some(search) => Query::read(&search.typed, 0, 0).folder,
+            None => self.view.folder(),
+        }
+    }
+
+    // --- Searching ---
+
+    /// Lists what's kept here and has this in it, as it's typed.
+    pub fn look_for(&mut self, typed: String, cx: &mut Context<Self>) {
+        let known = self.search.as_ref().map_or("", |search| search.typed.as_str());
+        if known == typed {
+            return;
+        }
+        self.search = (!typed.trim().is_empty()).then(|| Search { typed, gmail: HashMap::new(), asked: false });
+        self.threads.clear();
+        self.rows.clear();
+        self.listed = false;
+        self.forget_selection();
+        self.read(cx);
+        cx.notify();
+    }
+
+    /// Has Gmail look as well: it knows the text of all mail, also of what isn't kept here.
+    pub fn search_gmail(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown_accounts();
+        if let Some(search) = &mut self.search
+            && !search.asked
+        {
+            search.asked = true;
+            for at in shown {
+                self.held[at].send(Command::Search(search.typed.trim().to_owned()));
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn end_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_field.update(cx, |field, cx| field.clear(cx));
+        self.look_for(String::new(), cx);
+        window.focus(&self.focus, cx);
+    }
+
+    pub fn set_filter(&mut self, filter: crate::settings::Filter, cx: &mut Context<Self>) {
+        self.settings.filter = filter;
+        self.save_settings(cx);
+        self.forget_selection();
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.read(cx);
+        cx.notify();
+    }
+
     /// The row of a thread, read when it's about to be drawn.
     pub fn row(&mut self, key: Key) -> Option<ThreadRow> {
         if !self.rows.contains_key(&key) {
-            let row = self.held.get(key.0)?.store.rows(self.view.folder(), &[key.1]).ok()?.pop()?;
+            let row = self.held.get(key.0)?.store.rows(self.folder(), &[key.1]).ok()?.pop()?;
             self.rows.insert(key, row);
         }
         self.rows.get(&key).cloned()
@@ -659,7 +813,11 @@ impl Mail {
     // --- Going places ---
 
     pub fn go(&mut self, scope: Scope, view: View, cx: &mut Context<Self>) {
-        if (self.scope, &self.view) != (scope, &view) {
+        if self.search.take().is_some() {
+            self.search_field.update(cx, |field, cx| field.clear(cx));
+        }
+        self.panel = None;
+        if (self.scope, &self.view) != (scope, &view) || self.threads.is_empty() {
             (self.scope, self.view) = (scope, view);
             self.threads.clear();
             self.rows.clear();
@@ -774,7 +932,7 @@ impl Mail {
             return;
         }
         let due = if verb.waits() { now() + UNDO.as_secs().cast_signed() } else { 0 };
-        let folder = self.view.folder();
+        let folder = self.folder();
         if keys.len() <= MANY {
             let mut done = Vec::new();
             for account in 0..self.held.len() {
@@ -833,6 +991,7 @@ impl Mail {
         for (account, _) in &done {
             self.send(*account, Command::SyncNow);
         }
+        self.learn(&keys, &verb);
         if verb.waits() {
             self.offer_undo(verb.done(keys.len()), Undo::Actions(done), cx);
         } else if keys.len() > 1 {
@@ -845,6 +1004,33 @@ impl Mail {
         }
         self.read(cx);
         cx.notify();
+    }
+
+    /// What the user does with mail says what matters to them. A few at a time do; putting away
+    /// thousands at once only says that there were many.
+    fn learn(&mut self, keys: &[Key], verb: &Verb) {
+        if keys.len() > 20 {
+            return;
+        }
+        for key in keys {
+            let unread = self.rows.get(key).is_some_and(|row| row.unread > 0);
+            let habit = match verb {
+                Verb::Read if self.open_key() == Some(*key) => Habit::Opened,
+                Verb::Star => Habit::Starred,
+                Verb::Archive if unread => Habit::ArchivedUnread,
+                Verb::Delete | Verb::Spam if unread => Habit::Deleted,
+                _ => continue,
+            };
+            let folder = self.folder();
+            let Some(held) = self.held.get_mut(key.0) else {
+                continue;
+            };
+            let mine = held.address.clone();
+            let from = held.store.messages(folder, key.1).ok().and_then(|messages| Some(messages.last()?.from_address.clone()));
+            if let Some(from) = from.filter(|from| !from.is_empty() && !from.eq_ignore_ascii_case(&mine)) {
+                held.store.habit(&from, habit).ok();
+            }
+        }
     }
 
     /// Takes conversations off the list at once, and goes on to the next.
@@ -964,6 +1150,9 @@ impl Mail {
         // What's typed in a field of a panel is that field's.
         if !self.focus.is_focused(window) {
             if event.keystroke.key == "escape" {
+                if self.search.is_some() {
+                    return self.end_search(window, cx);
+                }
                 window.focus(&self.focus, cx);
                 self.panel = None;
                 cx.notify();
@@ -986,6 +1175,8 @@ impl Mail {
                 "a" => self.select_all(cx),
                 "z" => self.undo_last(cx),
                 "r" => self.refresh(cx),
+                "f" => self.search_field.update(cx, |field, cx| field.focus(window, cx)),
+                "n" => self.write(vec![], String::new(), cx),
                 _ => {}
             }
             return;
@@ -996,6 +1187,10 @@ impl Mail {
         match (typed, key) {
             (Some("#"), _) | (_, "delete") => self.act(Verb::Delete, cx),
             (Some("!"), _) => self.act(Verb::Spam, cx),
+            (Some("/"), _) => {
+                self.search_field.update(cx, |field, cx| field.focus(window, cx));
+                cx.stop_propagation();
+            }
             (Some("I"), _) => self.act(Verb::Read, cx),
             (Some("U"), _) => self.act(Verb::Unread, cx),
             (_, "e") => self.act(Verb::Archive, cx),
@@ -1004,6 +1199,10 @@ impl Mail {
                 self.act(if starred { Verb::Unstar } else { Verb::Star }, cx);
             }
             (_, "z") => self.undo_last(cx),
+            (_, "c") => self.write(vec![], String::new(), cx),
+            (_, "r") => self.answer_last(Answer::Sender, cx),
+            (_, "a") => self.answer_last(Answer::All, cx),
+            (_, "f") => self.answer_last(Answer::Forward, cx),
             (_, "l") if !self.selected.is_empty() => self.toggle_panel(Panel::Labels, cx),
             (_, "b") if !self.selected.is_empty() => self.toggle_panel(Panel::Snooze, cx),
             (_, "x") => {
@@ -1020,8 +1219,15 @@ impl Mail {
             },
             (_, "f5") => self.refresh(cx),
             (_, "escape") if self.panel.is_some() => self.toggle_panel(Panel::Settings, cx),
+            (_, "escape") if self.selected.is_empty() && self.search.is_some() => self.end_search(window, cx),
             (_, "escape") => self.unselect(cx),
             _ => {}
+        }
+    }
+
+    fn answer_last(&mut self, how: Answer, cx: &mut Context<Self>) {
+        if let Some(last) = self.opened.len().checked_sub(1) {
+            self.answer(last, how, cx);
         }
     }
 

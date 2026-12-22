@@ -391,6 +391,14 @@ impl<S: Read + Write> Mailbox for Client<S> {
         self.command(&command).map(|_| ())
     }
 
+    fn search(&mut self, folder: Folder, words: &str) -> Result<Vec<u32>> {
+        self.go(folder)?;
+        // As a literal: the words may be in any script.
+        let answers = self.literal("UID SEARCH CHARSET UTF-8 X-GM-RAW", words.as_bytes())?;
+        let found = answers.iter().filter_map(|answer| answer.strip_prefix(b"SEARCH"));
+        Ok(found.flat_map(values).filter_map(|uid| uid.number()).collect())
+    }
+
     fn put_draft(&mut self, raw: &[u8], before: Option<(u32, u32)>) -> Result<Option<(u32, u32)>> {
         let hidden = || ImapError::Refused("Drafts is hidden from IMAP in Gmail's settings".into());
         let drafts = self.names()?.drafts.ok_or_else(hidden)?;

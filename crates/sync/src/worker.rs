@@ -35,8 +35,14 @@ const MARGIN: Duration = Duration::from_secs(5 * 60);
 pub enum Command {
     /// Something was done here, or the user asks for new mail.
     SyncNow,
+    /// Something is waiting to be sent, or will be: when is looked at again.
+    Nudge,
     /// Someone waits to read this message.
     Fetch(u64),
+    /// Has Gmail search, also what isn't kept here.
+    Search(String),
+    /// A draft was sent or thrown away: its copy at Gmail goes as well.
+    RemoveDraft((u32, u32)),
     Stop,
 }
 
@@ -217,14 +223,31 @@ struct Orders<'a> {
     wanted: Vec<u64>,
     /// Handed out last, and perhaps not got yet.
     taken: Vec<u64>,
+    searches: Vec<String>,
+    drafts: Vec<(u32, u32)>,
+    /// Everything's to be looked at, not only what was asked for.
+    whole: bool,
 }
 
 impl Orders<'_> {
     fn take(&mut self, command: Command) -> Result<(), SyncError> {
         match command {
-            Command::SyncNow => Ok(()),
+            Command::SyncNow => {
+                self.whole = true;
+                Ok(())
+            }
+            Command::Nudge => Ok(()),
             Command::Fetch(msgid) => {
                 self.wanted.push(msgid);
+                Ok(())
+            }
+            Command::Search(words) => {
+                // Only the last one is still looked at.
+                self.searches = vec![words];
+                Ok(())
+            }
+            Command::RemoveDraft(copy) => {
+                self.drafts.push(copy);
                 Ok(())
             }
             Command::Stop => Err(SyncError::Stopped),
@@ -265,7 +288,7 @@ pub(crate) fn run(
     told: &AtomicBool,
     tell: &dyn Fn(Event),
 ) {
-    let mut orders = Orders { commands, wanted: Vec::new(), taken: Vec::new() };
+    let mut orders = Orders { commands, wanted: Vec::new(), taken: Vec::new(), searches: Vec::new(), drafts: Vec::new(), whole: false };
     let mut failures = 0;
     let mut last = None;
     loop {
@@ -323,6 +346,7 @@ fn stay(
         }
         *last = None;
         tell(Event::UpToDate);
+        errands(&mut *mailbox, store, orders, tell)?;
         outbox::send(post, store, tell)?;
         outbox::drafts(&mut *mailbox, store, tell)?;
         // Works through what's new: none of it takes long at a time.
@@ -337,6 +361,7 @@ fn stay(
         let began = Instant::now();
         while bodies(&mut *mailbox, store, since, BODIES, tell)? {
             attend(&mut *mailbox, store, &orders.now()?, tell)?;
+            errands(&mut *mailbox, store, orders, tell)?;
             outbox::send(post, store, tell)?;
             // Many bodies take long: new mail is looked for in between.
             if began.elapsed() > LOOK_UNTOLD {
@@ -361,14 +386,45 @@ fn stay(
             if slept(before) {
                 return Err(SyncError::Slept);
             }
-            if asked || Instant::now() >= look {
+            // Quick to do, and someone's waiting: before everything else is looked at.
+            errands(&mut *mailbox, store, orders, tell)?;
+            let whole = asked && std::mem::take(&mut orders.whole);
+            if whole || Instant::now() >= look {
                 break;
             }
-            attend(&mut *mailbox, store, &[], tell)?;
+            attend(&mut *mailbox, store, &orders.now()?, tell)?;
             outbox::send(post, store, tell)?;
             outbox::drafts(&mut *mailbox, store, tell)?;
         }
     }
+}
+
+/// Searches at Gmail, and takes drafts' copies away there.
+fn errands(mailbox: &mut dyn Mailbox, store: &mut Store, orders: &mut Orders<'_>, tell: &dyn Fn(Event)) -> Result<(), SyncError> {
+    while let Some(copy) = orders.drafts.last().copied() {
+        match mailbox.remove_draft(copy) {
+            Err(ImapError::Disconnected) => return Err(SyncError::Offline),
+            // Refused: it's gone already, or never was.
+            _ => orders.drafts.pop(),
+        };
+    }
+    while let Some(words) = orders.searches.pop() {
+        let threads = match mailbox.search(Folder::AllMail, &words) {
+            Ok(mut uids) => {
+                uids.sort_unstable();
+                // The newest are enough to look through.
+                let uids = &uids[uids.len().saturating_sub(1000)..];
+                store.threads_of(Folder::AllMail, uids)?
+            }
+            Err(ImapError::Disconnected) => {
+                orders.searches.push(words);
+                return Err(SyncError::Offline);
+            }
+            Err(_) => vec![],
+        };
+        tell(Event::Found { words, threads });
+    }
+    Ok(())
 }
 
 /// Puts back in the inbox what was snoozed until now.

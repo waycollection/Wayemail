@@ -52,14 +52,36 @@ fn store(address: &str) -> std::path::PathBuf {
             starred,
             labels: labels.iter().filter(|label| !label.is_empty()).map(|label| (*label).to_owned()).collect(),
             has_attachment: at == 1 || at == 7,
+            recipients: vec![wayemail_store::Recipient { address: address.into(), ..Default::default() }],
+            bulk: matches!(at, 4 | 6 | 9 | 10),
+            unsubscribe: if matches!(at, 4 | 6 | 9 | 10) { "<https://example.com/u>".into() } else { String::new() },
+            ..Default::default()
         };
         let raw = format!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}{}", if at == 1 { pdf } else { "\r\n--b--\r\n" });
         store.put_headers(Folder::AllMail, &[header(at, now - hours * 3600)]).expect("demo mail");
-        store.put_body(at.into(), raw.as_bytes(), &wayemail_sync::snippet(text)).expect("demo mail");
+        store.put_body(at.into(), raw.as_bytes(), &wayemail_sync::snippet(text), text, "").expect("demo mail");
+        let summary = match at {
+            3 => "Needs the final text for the store page",
+            4 => "Two library books are due back Friday",
+            6 => "Train ticket: coach 4, seat 22",
+            8 => "The small version ships first",
+            9 => "Your parcel arrives Thursday, 9 to 13",
+            10 => "Kernel 7.3: scheduler fixes and a new driver",
+            _ => "",
+        };
+        if !summary.is_empty() {
+            store.set_summary(at.into(), Some(summary), (at == 4).then_some(now + 3 * 86_400)).expect("demo mail");
+        }
+        let (priority, reason) = match at {
+            1 => (0.95, "You wrote in this conversation"),
+            2 => (0.85, "You often write to them"),
+            _ => (0.3, ""),
+        };
+        store.set_priorities(&[(at.into(), priority, reason.into())]).expect("demo mail");
         if at == 1 {
             let mine = Header { from_name: "Me".into(), seen: true, starred: false, has_attachment: false, ..header(100, now - 90_000) };
             store.put_headers(Folder::AllMail, &[mine]).expect("demo mail");
-            store.put_body(100, b"Subject: x\r\n\r\nSaturday looks clear. Which trail are we taking?", "Saturday looks clear. Which trail are we taking?").expect("demo mail");
+            store.put_body(100, b"Subject: x\r\n\r\nSaturday looks clear. Which trail are we taking?", "Saturday looks clear. Which trail are we taking?", "", "").expect("demo mail");
         }
     }
     // Mail with looks of its own.
@@ -79,11 +101,12 @@ fn store(address: &str) -> std::path::PathBuf {
             date: now - 60 * msgid as i64,
             size: 100,
             labels: vec!["\\Inbox".into()],
+            bulk: msgid != 202,
             ..Default::default()
         };
         store.put_headers(Folder::AllMail, &[header]).expect("demo mail");
         let raw = format!("Content-Type: text/html; charset=utf-8\r\n\r\n{html}");
-        store.put_body(msgid, raw.as_bytes(), "A message with looks of its own").expect("demo mail");
+        store.put_body(msgid, raw.as_bytes(), "A message with looks of its own", "", "").expect("demo mail");
     }
     if std::env::var_os("WAYEMAIL_COUNT").is_some() {
         let many = (1000..6000).map(|msgid| Header {

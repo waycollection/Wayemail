@@ -74,3 +74,25 @@ outline!(
     MORE,
     r#"<path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="2.600"/>"#
 );
+outline!(CHEVRON_DOWN, r#"<path d="m6 9.500 6 6 6-6"/>"#);
+outline!(CLOSE, r#"<path d="M6 6l12 12M18 6 6 18" stroke-width="2.600"/>"#);
+outline!(BOLD, r#"<path d="M7.500 5h5a3.500 3.500 0 0 1 0 7h-5zM7.500 12h6a3.500 3.500 0 0 1 0 7h-6z"/>"#);
+outline!(ITALIC, r#"<path d="M10.500 5h6M7.500 19h6M14 5l-4 14"/>"#);
+outline!(UNDERLINE, r#"<path d="M7.500 4.500V11a4.500 4.500 0 0 0 9 0V4.500M6.500 19.500h11"/>"#);
+outline!(
+    LINK,
+    r#"<path d="M10 14a4 4 0 0 0 5.700 0l2.800-2.800a4 4 0 0 0-5.700-5.700L11.500 6.800M14 10a4 4 0 0 0-5.700 0l-2.800 2.800a4 4 0 0 0 5.700 5.700l1.300-1.300"/>"#
+);
+outline!(BULLETS, r#"<path d="M9.500 6.500h10M9.500 12h10M9.500 17.500h10"/><path d="M5 6.500h.01M5 12h.01M5 17.500h.01" stroke-width="2.600"/>"#);
+outline!(QUOTE, r#"<path d="M5 5.500v13M9.500 8h10M9.500 12h10M9.500 16h6"/>"#);
+outline!(
+    COMPOSE,
+    r#"<path d="M12.500 5H7a2.500 2.500 0 0 0-2.500 2.500V17A2.500 2.500 0 0 0 7 19.500h9.500A2.500 2.500 0 0 0 19 17v-5.500"/><path d="m10 14 .6-2.900L18 3.700l2.300 2.300-7.400 7.400z"/>"#
+);
+outline!(REPLY, r#"<path d="M9.500 6 4 11.500 9.500 17M4 11.500h9a6.500 6.500 0 0 1 6.500 6.500"/>"#);
+outline!(REPLY_ALL, r#"<path d="M7.500 6 2 11.500 7.500 17M12 6l-5.500 5.500L12 17M6.500 11.500H14a6.500 6.500 0 0 1 6.500 6.500"/>"#);
+outline!(FORWARD, r#"<path d="M14.500 6 20 11.500 14.500 17M20 11.500h-9A6.500 6.500 0 0 0 4.500 18"/>"#);
+outline!(SEARCH, r#"<circle cx="11" cy="11" r="6.500"/><path d="m16 16 4 4"/>"#);
+outline!(PLUS, r#"<path d="M12 5.500v13M5.500 12h13"/>"#);
+outline!(LEAVE, r#"<path d="M10 4.500H7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h3M15 8l4 4-4 4M19 12h-9"/>"#);
+outline!(SAVE, r#"<path d="M12 4.500v10M8 11l4 4 4-4M5 19.500h14"/>"#);

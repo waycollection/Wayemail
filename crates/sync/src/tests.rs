@@ -266,6 +266,11 @@ impl Mailbox for Gmail {
         Ok(Some((1, uid)))
     }
 
+    fn search(&mut self, folder: Folder, words: &str) -> wayemail_imap::Result<Vec<u32>> {
+        self.call()?;
+        Ok(self.of(folder).values().filter(|(header, _)| header.subject.contains(words)).map(|(header, _)| header.uid).collect())
+    }
+
     fn remove_draft(&mut self, (_, uid): (u32, u32)) -> wayemail_imap::Result<()> {
         self.call()?;
         self.drafts.remove(&uid);
@@ -748,6 +753,9 @@ impl Mailbox for Shared {
     }
     fn put_draft(&mut self, raw: &[u8], before: Option<(u32, u32)>) -> wayemail_imap::Result<Option<(u32, u32)>> {
         self.0.borrow_mut().put_draft(raw, before)
+    }
+    fn search(&mut self, folder: Folder, words: &str) -> wayemail_imap::Result<Vec<u32>> {
+        self.0.borrow_mut().search(folder, words)
     }
     fn remove_draft(&mut self, copy: (u32, u32)) -> wayemail_imap::Result<()> {
         self.0.borrow_mut().remove_draft(copy)

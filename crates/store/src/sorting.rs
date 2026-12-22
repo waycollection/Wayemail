@@ -118,6 +118,17 @@ impl Store {
             .collect()
     }
 
+    /// The threads of a view with something unread in them that matters, from `since` on.
+    pub fn top(&self, view: &crate::View, since: i64) -> Result<Vec<u64>> {
+        self.db
+            .prepare_cached(
+                "SELECT DISTINCT v.thrid FROM messages m JOIN views v ON v.msgid = m.msgid AND v.label = ?1
+                 WHERE m.seen = 0 AND m.priority >= 0.7 AND m.date >= ?2",
+            )?
+            .query_map(params![view.label(), since], |row| read_id(row, 0))?
+            .collect()
+    }
+
     pub fn set_priorities(&mut self, found: &[(u64, f32, String)]) -> Result<()> {
         let tx = self.db.transaction()?;
         for (msgid, priority, reason) in found {

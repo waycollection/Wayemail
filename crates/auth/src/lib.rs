@@ -11,7 +11,7 @@ mod token;
 
 pub use client::ClientFile;
 pub use keyring::{forget, load, save};
-pub use token::{AccessToken, RefreshToken, refresh, revoke};
+pub use token::{AccessToken, RefreshToken, refresh};
 
 use loopback::Loopback;
 use std::{fmt, sync::atomic::AtomicBool, time::Duration};

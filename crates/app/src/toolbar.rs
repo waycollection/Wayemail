@@ -44,6 +44,26 @@ fn snoozes(now: &Zoned) -> Vec<(&'static str, String, i64)> {
         .collect()
 }
 
+/// When a message can be sent later: a name, how it's shown, and when.
+pub fn later(now: &Zoned) -> Vec<(&'static str, String, i64)> {
+    let at = |days: i64, hour: i8| {
+        let day = now.date().checked_add(days.days()).ok()?;
+        day.at(hour, 0, 0, 0).to_zoned(now.time_zone().clone()).ok()
+    };
+    let monday = match i64::from(now.date().weekday().until(Weekday::Monday)) {
+        0 => 7,
+        days => days,
+    };
+    let hour = now.checked_add(1.hours()).ok();
+    [("In an hour", hour), ("Tomorrow morning", at(1, 8)), ("Tomorrow afternoon", at(1, 13)), ("Monday morning", at(monday, 8))]
+        .into_iter()
+        .filter_map(|(name, when)| {
+            let when = when?;
+            Some((name, when.strftime("%a %H:%M").to_string(), when.timestamp().as_second()))
+        })
+        .collect()
+}
+
 impl Mail {
     pub fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let none = self.selected.is_empty();
@@ -98,6 +118,7 @@ impl Mail {
             )
             .child(div().flex_1().min_w_0())
             .child(self.status(cx))
+            .child(div().flex_none().w(px((self.width * 0.24).clamp(140., 280.))).child(self.search_field.clone()))
             .child(
                 tip(div().id("refresh-tip"), "Look for new mail", Some("Ctrl R")).child(
                     Button::icon_only("refresh", icons::REFRESH, "Look for new mail")
@@ -381,13 +402,12 @@ impl Mail {
 
     /// The name of what's listed, with the account's when there are several.
     pub fn title(&self) -> SharedString {
+        if self.search.is_some() {
+            return "Search".into();
+        }
         let view = crate::sidebar::name(&self.view);
         match self.scope {
-            Scope::Every if self.held.len() > 1 => "All Inboxes".into(),
-            Scope::One(at) if self.held.len() > 1 => {
-                let shown = self.held.get(at).and_then(|held| settings_of(&self.settings.accounts, &held.address));
-                shown.map_or(view.clone(), |account| format!("{view}, {}", account.shown()).into())
-            }
+            Scope::Every if self.held.len() > 1 && self.view == View::Inbox => "All Inboxes".into(),
             _ => view,
         }
     }

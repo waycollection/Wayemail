@@ -71,6 +71,8 @@ pub trait Mailbox {
     fn apply(&mut self, folder: Folder, uids: &[u32], action: &Action) -> Result<()>;
     /// Puts a draft in Gmail's Drafts, in place of its copy there before.
     fn put_draft(&mut self, raw: &[u8], before: Option<(u32, u32)>) -> Result<Option<(u32, u32)>>;
+    /// The messages in a folder that Gmail finds for a search, written as in Gmail.
+    fn search(&mut self, folder: Folder, words: &str) -> Result<Vec<u32>>;
     /// Takes a draft's copy away.
     fn remove_draft(&mut self, copy: (u32, u32)) -> Result<()>;
 }

@@ -67,6 +67,15 @@ impl Store {
             .exists([address])
     }
 
+    /// What the user is called in the mail they sent, most of the time.
+    pub fn own_name(&self, address: &str) -> Result<String> {
+        self.db
+            .prepare_cached("SELECT name FROM addresses WHERE address = ?1 AND role = 0 AND sent = 1 AND name <> '' GROUP BY name ORDER BY COUNT(*) DESC LIMIT 1")?
+            .query_row([address], |row| row.get(0))
+            .optional()
+            .map(Option::unwrap_or_default)
+    }
+
     /// Keeps a draft: a new one, or a newer state of one.
     pub fn put_draft(&mut self, draft: Option<i64>, content: &str, now: i64) -> Result<i64> {
         if let Some(draft) = draft {

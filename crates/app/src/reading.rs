@@ -1,17 +1,20 @@
 //! The reading pane: the open thread as a conversation, as plain text for now.
 
 use crate::{
+    attached::Do,
+    composer::Answer,
     fonts, format,
     html_view::addresses,
     icons,
     settings::Layout,
+    tip::tip,
     window::{HOVER, Mail, Opened, clear},
 };
 use palette::IntoColor as _;
 use waykit::{
     ActiveTheme as _, Context, FontWeight, HighlightStyle, InteractiveText, IntoElement, MotionDurationExt as _, SharedString,
     StyledText, UnderlineStyle, Window,
-    components::{Button, ButtonSize, Spinner, hover_scrollbar},
+    components::{Button, ButtonSize, ButtonStyle, Spinner, hover_scrollbar},
     div, ease_in_out,
     prelude::*,
     px, rgb, svg,
@@ -257,12 +260,63 @@ impl Mail {
                     },
                 )))
         });
+        let draft = header.labels.iter().any(|label| label == "\\Draft");
+        let several = header.recipients.len() > 1;
+        let act = |id: &'static str, icon: &'static [u8], text: &'static str, key: Option<&'static str>, how: Answer, cx: &mut Context<Self>| {
+            tip(div().id((id, header.msgid)), text, key)
+                .child(Button::new((id, header.msgid + 1), text).icon(icon).on_click(cx.listener(move |this, _, _, cx| this.answer(at, how, cx))))
+        };
+        let answers = if draft {
+            div().px_4().flex().child(
+                Button::new(("edit-draft", header.msgid), "Edit draft")
+                    .icon(icons::COMPOSE)
+                    .style(ButtonStyle::Prominent)
+                    .on_click(cx.listener(move |this, _, _, cx| this.edit_draft(at, cx))),
+            )
+        } else {
+            div()
+                .px_4()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(act("reply", icons::REPLY, "Reply", Some("R"), Answer::Sender, cx))
+                .when(several, |this| this.child(act("reply-all", icons::REPLY_ALL, "Reply all", Some("A"), Answer::All, cx)))
+                .child(act("forward", icons::FORWARD, "Forward", Some("F"), Answer::Forward, cx))
+        };
+        // As text, or as it was made; and out of what it's one of many of.
+        let formatted = opened.body.as_ref().is_some_and(|body| body.message.is_some());
+        let unsubscribe = header.unsubscribe.clone();
+        let more = div()
+            .px_4()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .when(formatted, |this| {
+                this.child(Button::new(("as-text", header.msgid), if as_text { "Show as it was made" } else { "Show as text" }).size(ButtonSize::Small).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(opened) = this.opened.get_mut(at) {
+                            opened.as_text = Some(!as_text);
+                            cx.notify();
+                        }
+                    }),
+                ))
+            })
+            .when(!unsubscribe.is_empty(), |this| {
+                this.child(Button::new(("unsubscribe", header.msgid), "Unsubscribe").size(ButtonSize::Small).on_click(cx.listener(
+                    move |this, _, _, cx| this.unsubscribe(&unsubscribe, cx),
+                )))
+            });
+        let account = self.open_key().map_or(0, |key| key.0);
         let attachments = opened.body.as_ref().map(|body| body.readable.attachments.clone()).unwrap_or_default();
         card.id(("message", header.msgid)).flex().flex_col().gap_3().py(px(14.)).child(head.mx_4()).children(banner).child(body).when(
             !attachments.is_empty(),
             |this| {
-                this.child(div().px_4().flex().flex_wrap().gap_2().children(attachments.into_iter().map(|(name, size)| {
-                    div()
+                this.child(div().px_4().flex().flex_wrap().gap_2().children(attachments.into_iter().enumerate().map(|(which, (name, size))| {
+                    let msgid = header.msgid;
+                    tip(div().id(SharedString::from(format!("attached-{msgid}-{which}"))), "Open", None)
+                        .cursor_pointer()
+                        .hover_style(move |style| style.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| this.attachment_do(account, msgid, which, Do::Open, cx)))
                         .flex()
                         .items_center()
                         .gap_2()
@@ -279,13 +333,38 @@ impl Mail {
                                 .child(div().truncate().child(name))
                                 .child(div().text_size(px(12.)).text_color(secondary).child(format::size(size))),
                         )
+                        .child(
+                            tip(div().id(SharedString::from(format!("save-{msgid}-{which}"))), "Save", None).flex_none().child(
+                                Button::icon_only(SharedString::from(format!("save-button-{msgid}-{which}")), icons::SAVE, "Save")
+                                    .style(ButtonStyle::Plain)
+                                    .size(ButtonSize::Small)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.attachment_do(account, msgid, which, Do::Save, cx);
+                                    })),
+                            ),
+                        )
                 })))
             },
         )
+        .child(answers)
+        .when(formatted || !header.unsubscribe.is_empty(), |this| this.child(more))
     }
 }
 
 impl Mail {
+    /// Asks a sender for no more: on their page, or by a message that's only to be sent.
+    fn unsubscribe(&mut self, written: &str, cx: &mut Context<Self>) {
+        let addresses: Vec<&str> = written.split(',').map(|part| part.trim().trim_matches(['<', '>'])).collect();
+        if let Some(page) = addresses.iter().find(|address| address.starts_with("https://") || address.starts_with("http://")) {
+            return cx.open_url(page);
+        }
+        if let Some((to, subject, text)) = addresses.iter().find_map(|address| crate::composer::mailto(address)) {
+            let subject = if subject.is_empty() { "Unsubscribe".into() } else { subject };
+            self.write_with(to, subject, text, cx);
+        }
+    }
+
     /// A message that's only text, the addresses in it as links.
     fn plain_text(&self, msgid: u64, text: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let accent: waykit::Hsla = cx.theme().accent_hover.into_color();

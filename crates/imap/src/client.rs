@@ -192,28 +192,41 @@ impl<S: Read + Write> Client<S> {
 
     /// Puts a message in a folder. Gives the folder's validity and the message's number there.
     pub(crate) fn append(&mut self, start: &str, raw: &[u8]) -> Result<Option<(u32, u32)>> {
+        let (_, result) = self.with_literal(start, raw)?;
+        // `[APPENDUID 1 42]`
+        let mut numbers = result.split("[APPENDUID ").nth(1).unwrap_or_default().split([' ', ']']);
+        let mut number = || numbers.next()?.parse().ok();
+        Ok(number().zip(number()))
+    }
+
+    /// Sends a command that ends with a text given as it is, whatever is in it.
+    pub(crate) fn literal(&mut self, start: &str, text: &[u8]) -> Result<Vec<Vec<u8>>> {
+        self.with_literal(start, text).map(|(answers, _)| answers)
+    }
+
+    fn with_literal(&mut self, start: &str, text: &[u8]) -> Result<(Vec<Vec<u8>>, String)> {
         self.commands += 1;
         let tag = format!("w{} ", self.commands);
-        self.send(&format!("{tag}{start} {{{}}}\r\n", raw.len()))?;
-        let mut given = false;
+        self.send(&format!("{tag}{start} {{{}}}\r\n", text.len()))?;
+        let (mut given, mut answers) = (false, Vec::new());
         loop {
-            let answer = self.answer()?;
+            let mut answer = self.answer()?;
             if answer.starts_with(b"+") && !given {
                 given = true;
                 let stream = self.stream.get_mut();
-                stream.write_all(raw).and_then(|()| stream.write_all(b"\r\n")).and_then(|()| stream.flush()).map_err(lost)?;
+                stream.write_all(text).and_then(|()| stream.write_all(b"\r\n")).and_then(|()| stream.flush()).map_err(lost)?;
             } else if answer.starts_with(b"* BYE") {
                 return Err(ImapError::Disconnected);
+            } else if answer.starts_with(b"* ") {
+                answer.drain(..2);
+                answers.push(answer);
             } else if let Some(result) = answer.strip_prefix(tag.as_bytes()) {
                 let text = String::from_utf8_lossy(result);
                 let text = text.trim_end();
-                let Some(why) = text.strip_prefix("OK") else {
-                    return Err(ImapError::Refused(text.trim_start_matches("NO ").into()));
+                return match text.strip_prefix("OK") {
+                    Some(why) => Ok((answers, why.to_owned())),
+                    None => Err(ImapError::Refused(text.trim_start_matches("NO ").into())),
                 };
-                // `[APPENDUID 1 42]`
-                let mut numbers = why.split("[APPENDUID ").nth(1).unwrap_or_default().split([' ', ']']);
-                let mut number = || numbers.next()?.parse().ok();
-                return Ok(number().zip(number()));
             }
         }
     }
