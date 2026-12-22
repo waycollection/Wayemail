@@ -27,6 +27,11 @@ pub fn crash_log() -> PathBuf {
     base("XDG_CACHE_HOME", ".cache").join("crash.log")
 }
 
+/// What the graphics driver made of the window's shaders.
+pub fn shaders() -> PathBuf {
+    base("XDG_CACHE_HOME", ".cache").join("shaders")
+}
+
 /// An account's mail, in a folder only its owner can look into.
 pub fn mail(address: &str) -> io::Result<PathBuf> {
     let folder = base("XDG_DATA_HOME", ".local/share");

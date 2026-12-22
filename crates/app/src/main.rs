@@ -19,6 +19,7 @@ use waykit::{App, QuitMode, Theme, application};
 
 fn main() {
     keep_crashes();
+    keep_shaders();
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--sync-once") {
         if let Err(error) = once::run() {
@@ -37,6 +38,19 @@ fn main() {
         cx.text_system().set_default_family(Some(fonts::TEXT.into()));
         window::open(demo, cx);
     });
+}
+
+/// Gives NVIDIA's driver a folder of Wayemail's own for compiled shaders. The one all apps share
+/// stops taking new ones when it's full (1 GB), and then the window takes 4 seconds to open every
+/// time rather than a quarter of one.
+fn keep_shaders() {
+    const VARIABLE: &str = "__GL_SHADER_DISK_CACHE_PATH";
+    let folder = places::shaders();
+    if std::env::var_os(VARIABLE).is_none() && std::fs::create_dir_all(&folder).is_ok() {
+        // SAFETY: the first thing `main` does, before there's another thread to read the
+        // environment meanwhile.
+        unsafe { std::env::set_var(VARIABLE, folder) };
+    }
 }
 
 /// Writes every crash, with where it happened, to `~/.cache/wayemail/crash.log`, as well as the
