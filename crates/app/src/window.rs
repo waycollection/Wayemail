@@ -1,39 +1,56 @@
 //! The window: what it knows, what it does, and how its parts are arranged.
 
 use crate::{
-    fonts, icons, places,
-    settings::{Layout, Settings},
+    fonts,
+    held::{Health, Held},
+    places,
+    settings::{self, Layout, Settings},
     thread::{self, Verb},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use wayemail_auth::{Account, AuthError, ClientFile};
-use wayemail_store::{Header, Sort, Store, ThreadRow, View};
-use wayemail_sync::{Command, Event, Readable, Worker, readable};
+use wayemail_store::{Column, Folder, Header, Place, Sort, Store, ThreadRow, View};
+use wayemail_sync::{Command, Event, Readable, now, readable};
 use waykit::{
-    ActiveTheme as _, Anchor, App, Context, FocusHandle, IntoElement, KeyDownEvent, Pixels, Point, Render,
-    ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window, anchored,
+    ActiveTheme as _, App, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MotionDurationExt as _, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString,
+    UniformListScrollHandle, Window,
     components::{
-        Button, ButtonSize, ButtonStyle, Menu, MenuAlign, MenuItem, MenuPlacement, SegmentedControl, ShowToast as _,
-        Spinner, Toast, ToastKind, ToastPlacement, toasts,
+        Button, ButtonSize, ButtonStyle, ShowToast as _, TextArea, Toast, ToastKind, ToastPlacement, toasts,
     },
-    deferred, div, point,
+    div, ease_in_out, point,
     prelude::*,
-    px, svg,
+    px,
 };
 
 /// How long hovering takes to show, as everywhere in waykit's apps.
 pub const HOVER: Duration = Duration::from_millis(64);
 
-/// How often the sync is listened to.
+/// How often the syncs are listened to.
 const LISTEN_EVERY: Duration = Duration::from_millis(100);
+
+/// How long an archived or deleted conversation can be called back.
+const UNDO: Duration = Duration::from_secs(8);
+
+/// The window's zooms, as Wayplorer's.
+const ZOOMS: [f32; 9] = [0.67, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2.];
+
+/// The strip a pane is resized by.
+pub const EDGE: f32 = 5.;
+
+/// More conversations than this are done something to in the background.
+const MANY: usize = 100;
+
+/// A thread, and the account it's in.
+pub type Key = (usize, u64);
 
 /// What stands between the user and their mail, if anything.
 #[derive(Clone)]
@@ -44,15 +61,11 @@ pub enum Stage {
     Mail,
 }
 
-/// How the sync is doing.
-#[derive(Clone, PartialEq)]
-pub enum Health {
-    Good,
-    First { done: u32, total: u32 },
-    Offline,
-    SignInAgain,
-    NoKeyring,
-    Problem(SharedString),
+/// Whose mail is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Every,
+    One(usize),
 }
 
 /// A message of the open thread.
@@ -68,92 +81,154 @@ pub struct Opened {
     pub whole: bool,
 }
 
-/// What's read of the store in the background, all at once.
-struct Read {
-    threads: Vec<u64>,
-    unread: HashMap<View, u32>,
-    labels: Vec<String>,
-    opened: Option<Vec<ReadMessage>>,
+/// What's open over the window.
+#[derive(Clone, PartialEq)]
+pub enum Panel {
+    Settings,
+    Labels,
+    Snooze,
+    /// What's done to the whole list.
+    List,
+    /// The right-click menu of the selection.
+    Menu(Point<Pixels>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Resize {
+    Sidebar,
+    List,
+    Height,
+}
+
+/// What an account's settings are typed in.
+pub struct Editing {
+    pub address: String,
+    pub name: Entity<TextArea>,
+    pub signature: Entity<TextArea>,
 }
 
 /// A message, its body if it's here, and whether it couldn't be had.
 type ReadMessage = (Header, Option<Arc<Readable>>, bool);
 
+/// What's read of the stores in the background, all at once.
+struct Read {
+    threads: Vec<Key>,
+    /// For each account.
+    counts: Vec<(HashMap<View, u32>, Vec<String>)>,
+    opened: Option<Vec<ReadMessage>>,
+}
+
 pub struct Mail {
     pub settings: Settings,
     pub stage: Stage,
-    pub health: Health,
+    pub client: Option<ClientFile>,
+    pub held: Vec<Held>,
     /// The mail kept here couldn't be read, the last time it was tried.
-    unreadable: Option<SharedString>,
-    client: Option<ClientFile>,
-    /// For what's drawn and done.
-    pub store: Option<Store>,
-    /// A second connection, for what takes longer: that's read in the background.
-    reader: Option<Arc<Mutex<Store>>>,
-    worker: Option<Worker>,
+    pub unreadable: Option<SharedString>,
+    pub scope: Scope,
     pub view: View,
     pub sort: Sort,
-    pub threads: Vec<u64>,
-    pub rows: HashMap<u64, ThreadRow>,
-    pub unread: HashMap<View, u32>,
-    pub labels: Vec<String>,
+    pub threads: Vec<Key>,
+    pub rows: HashMap<Key, ThreadRow>,
     /// The first list was read: an empty one really is empty.
     pub listed: bool,
-    pub selected: Option<u64>,
+    pub selected: HashSet<Key>,
+    /// Where the keys go on from, and where a range began.
+    pub cursor: Option<Key>,
+    anchor: Option<Key>,
     pub opened: Vec<Opened>,
     reading: bool,
     read_again: bool,
     /// The thread was just opened: it's marked read once it's here.
     mark_read: bool,
-    settings_open: bool,
-    menu: Option<(Point<Pixels>, u64)>,
+    /// Something done to so many conversations that it takes a while.
+    pub busy: bool,
+    pub panel: Option<Panel>,
+    /// The panel a click beside it just closed: the click may be on the button that opened it.
+    closed: Option<(Panel, Instant)>,
+    pub editing: Option<Editing>,
+    /// The account asked about removing.
+    pub removing: Option<String>,
+    pub new_label: Entity<TextArea>,
+    pub resizing: Option<(Resize, f32, f32)>,
+    /// What can still be undone, the last last.
+    undo: Vec<Undo>,
     pub focus: FocusHandle,
     pub list_scroll: UniformListScrollHandle,
     pub sidebar_scroll: ScrollHandle,
     pub reading_scroll: ScrollHandle,
+    pub panel_scroll: ScrollHandle,
     pub width: f32,
     pub height: f32,
 }
 
+/// Actions still waiting, by account, or a thread snoozed.
+#[derive(Clone)]
+enum Undo {
+    Actions(Vec<(usize, Vec<i64>)>),
+    Snooze(Vec<Key>),
+}
+
 impl Mail {
-    pub fn new(demo: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+    pub fn new(demo: Option<Vec<(String, PathBuf)>>, cx: &mut Context<Self>) -> Self {
+        let new_label = cx.new(|cx| TextArea::single_line(cx).placeholder("New label"));
+        cx.subscribe(&new_label, |this, field, event: &waykit::components::TextAreaEvent, cx| {
+            if let waykit::components::TextAreaEvent::Submitted(name) = event {
+                let name = name.trim().trim_matches('/').to_owned();
+                if !name.is_empty() && !name.starts_with('\\') {
+                    field.update(cx, |field, cx| field.clear(cx));
+                    this.act(Verb::Label(name, true), cx);
+                }
+            }
+        })
+        .detach();
         let mut this = Self {
             settings: Settings::read(&places::settings()),
             stage: Stage::SignedOut { why: None },
-            health: Health::Good,
-            unreadable: None,
             client: None,
-            store: None,
-            reader: None,
-            worker: None,
+            held: Vec::new(),
+            unreadable: None,
+            scope: Scope::One(0),
             view: View::Inbox,
             sort: Sort::default(),
             threads: Vec::new(),
             rows: HashMap::new(),
-            unread: HashMap::new(),
-            labels: Vec::new(),
             listed: false,
-            selected: None,
+            selected: HashSet::new(),
+            cursor: None,
+            anchor: None,
             opened: Vec::new(),
             reading: false,
             read_again: false,
             mark_read: false,
-            settings_open: false,
-            menu: None,
-            focus,
+            busy: false,
+            panel: None,
+            closed: None,
+            editing: None,
+            removing: None,
+            new_label,
+            resizing: None,
+            undo: Vec::new(),
+            focus: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             reading_scroll: ScrollHandle::new(),
+            panel_scroll: ScrollHandle::new(),
             width: 1280.,
             height: 800.,
         };
-        if let Some(file) = demo {
-            this.settings.account = Some("me@example.com".into());
-            this.open_store(file, cx);
+        if let Some(demo) = demo {
+            this.settings.accounts.clear();
+            for (address, file) in demo {
+                let color = this.settings.free_color();
+                this.settings.accounts.push(settings::Account { address: address.clone(), color, ..Default::default() });
+                this.held.extend(Held::open_file(&address, &file).ok());
+            }
+            this.stage = Stage::Mail;
+            this.scope_at_first();
             #[cfg(debug_assertions)]
             this.show_for_picture();
+            this.read(cx);
         } else {
             this.begin(cx);
         }
@@ -175,74 +250,82 @@ impl Mail {
         let show = std::env::var("WAYEMAIL_SHOW").unwrap_or_default();
         for what in show.split(',') {
             match what {
-                "thread" => self.selected = Some(1),
-                "settings" => self.settings_open = true,
-                "menu" => self.menu = Some((point(px(320.), px(200.)), 2)),
-                "progress" => self.health = Health::First { done: 4653, total: 10855 },
-                "offline" => self.health = Health::Offline,
-                "again" => self.health = Health::SignInAgain,
+                "thread" => (self.selected, self.cursor) = (HashSet::from([(0, 1)]), Some((0, 1))),
+                "many" => self.selected = HashSet::from([(0, 1), (0, 2), (0, 3)]),
+                "settings" => self.panel = Some(Panel::Settings),
+                "labels" => self.panel = Some(Panel::Labels),
+                "snooze" => self.panel = Some(Panel::Snooze),
+                "list" => self.panel = Some(Panel::List),
+                "menu" => self.panel = Some(Panel::Menu(point(px(320.), px(200.)))),
+                "progress" => self.held[0].health = Health::First { done: 4653, total: 10855 },
+                "offline" => self.held[0].health = Health::Offline,
+                "again" => self.held[0].health = Health::SignInAgain,
                 "empty" => self.view = View::Drafts,
+                "archived" => self.view = View::Archived,
+                "removing" => self.removing = Some(self.held[0].address.clone()),
                 "welcome" => self.stage = Stage::SignedOut { why: Some("Wayemail wasn't allowed to use your Gmail".into()) },
                 "no-file" => self.stage = Stage::NoClientFile,
-                _ => {}
+                _ => {
+                    if let Some(at) = what.strip_prefix("open-").and_then(|at| at.parse().ok()) {
+                        (self.selected, self.cursor) = (HashSet::from([(0, at)]), Some((0, at)));
+                    }
+                }
             }
         }
     }
+
+    fn scope_at_first(&mut self) {
+        self.scope = if self.held.len() > 1 { Scope::Every } else { Scope::One(0) };
+        self.view = View::Inbox;
+    }
+
+    // --- Accounts ---
 
     /// Looks for what's needed to start, and starts if it's all there.
     pub fn begin(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
         match ClientFile::read(&places::client_file()) {
             Ok(client) => self.client = Some(client),
-            Err(AuthError::NoClientFile) => {
-                self.stage = Stage::NoClientFile;
-                return cx.notify();
-            }
-            Err(error) => {
-                self.stage = Stage::SignedOut { why: Some(error.to_string().into()) };
-                return cx.notify();
+            Err(AuthError::NoClientFile) => return self.stage = Stage::NoClientFile,
+            Err(error) => return self.stage = Stage::SignedOut { why: Some(error.to_string().into()) },
+        }
+        // The old ones end before new ones begin on the same mail.
+        self.held.clear();
+        let mut why = None;
+        for account in &self.settings.accounts {
+            match Held::open(&account.address, self.client.as_ref()) {
+                Ok(held) => self.held.push(held),
+                Err(error) => why = Some(error.into()),
             }
         }
-        if let Some(address) = self.settings.account.clone() {
-            self.start(Account { address }, cx);
+        self.forget_selection();
+        self.scope_at_first();
+        if self.held.is_empty() {
+            self.stage = Stage::SignedOut { why };
         } else {
-            self.stage = Stage::SignedOut { why: None };
-            cx.notify();
+            self.stage = Stage::Mail;
+            self.unreadable = why;
+            self.read(cx);
         }
     }
 
-    fn start(&mut self, account: Account, cx: &mut Context<Self>) {
-        let file = match places::mail(&account.address) {
-            Ok(file) => file,
-            Err(error) => {
-                self.stage = Stage::SignedOut { why: Some(format!("There's nowhere to keep mail: {error}").into()) };
-                return cx.notify();
-            }
-        };
-        self.open_store(file.clone(), cx);
-        if let (Stage::Mail, Some(client)) = (&self.stage, self.client.clone()) {
-            self.worker = Some(wayemail_sync::start(client, account, file));
-        }
-    }
-
-    fn open_store(&mut self, file: PathBuf, cx: &mut Context<Self>) {
-        match Store::open(&file).and_then(|store| Ok((store, Store::open(&file)?))) {
-            Ok((store, reader)) => {
-                self.store = Some(store);
-                self.reader = Some(Arc::new(Mutex::new(reader)));
-                self.stage = Stage::Mail;
-                self.health = Health::Good;
-                (self.threads, self.selected, self.opened, self.listed) = Default::default();
-                self.read(cx);
-            }
-            Err(error) => {
-                self.stage = Stage::SignedOut { why: Some(format!("The mail kept here can't be opened: {error}").into()) };
+    /// Starts an account's sync again, after signing in or unlocking the keyring.
+    pub fn restart(&mut self, address: &str, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        if let Some(held) = self.held.iter_mut().find(|held| held.address == address) {
+            held.worker = None;
+            match Held::open(address, client.as_ref()) {
+                Ok(new) => *held = new,
+                Err(error) => held.health = Health::Problem(error.into()),
             }
         }
+        self.read(cx);
         cx.notify();
     }
 
     /// Signs in, with `only` this account if it's one that was signed in before.
     pub fn sign_in(&mut self, only: Option<Account>, cx: &mut Context<Self>) {
+        self.panel = None;
         let Some(client) = self.client.clone() else {
             return self.begin(cx);
         };
@@ -268,25 +351,7 @@ impl Mail {
                     let Ok(result) = answered.try_recv() else {
                         return false;
                     };
-                    match result {
-                        Ok(account) => {
-                            this.settings.account = Some(account.address.clone());
-                            this.save_settings(cx);
-                            this.start(account, cx);
-                        }
-                        Err(error) => {
-                            let why = (error != AuthError::Cancelled).then(|| error.to_string().into());
-                            // Asked to sign in again and didn't: the mail kept here is still here.
-                            if this.store.is_some() {
-                                this.stage = Stage::Mail;
-                                if let Some(why) = why {
-                                    cx.show_toast(Toast::new(why).kind(ToastKind::Error));
-                                }
-                            } else {
-                                this.stage = Stage::SignedOut { why };
-                            }
-                        }
-                    }
+                    this.signed_in(result, cx);
                     cx.notify();
                     true
                 });
@@ -299,6 +364,45 @@ impl Mail {
         cx.notify();
     }
 
+    fn signed_in(&mut self, result: Result<Account, AuthError>, cx: &mut Context<Self>) {
+        let account = match result {
+            Ok(account) => account,
+            Err(error) => {
+                let why: Option<SharedString> = (error != AuthError::Cancelled).then(|| error.to_string().into());
+                // The mail kept here is still here.
+                if self.held.is_empty() {
+                    self.stage = Stage::SignedOut { why };
+                } else {
+                    self.stage = Stage::Mail;
+                    if let Some(why) = why {
+                        cx.show_toast(Toast::new(why).kind(ToastKind::Error));
+                    }
+                }
+                return;
+            }
+        };
+        self.stage = Stage::Mail;
+        if self.held.iter().any(|held| held.address == account.address) {
+            return self.restart(&account.address, cx);
+        }
+        if !self.settings.accounts.iter().any(|known| known.address == account.address) {
+            let color = self.settings.free_color();
+            self.settings.accounts.push(settings::Account { address: account.address.clone(), color, ..Default::default() });
+            self.save_settings(cx);
+        }
+        match Held::open(&account.address, self.client.as_ref()) {
+            Ok(held) => {
+                self.held.push(held);
+                self.forget_selection();
+                self.scope_at_first();
+            }
+            Err(error) => {
+                self.unreadable = Some(error.into());
+            }
+        }
+        self.read(cx);
+    }
+
     pub fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
         if let Stage::SigningIn { cancel } = &self.stage {
             cancel.store(true, Ordering::Relaxed);
@@ -306,61 +410,120 @@ impl Mail {
         cx.notify();
     }
 
-    fn save_settings(&self, cx: &mut Context<Self>) {
+    /// Takes an account out: Google forgets Wayemail, the keyring its token, and this computer
+    /// its mail.
+    pub fn remove_account(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.removing = None;
+        self.editing = None;
+        // Its sync ends here.
+        self.held.retain(|held| held.address != address);
+        self.settings.accounts.retain(|account| account.address != address);
+        self.save_settings(cx);
+        self.undo.clear();
+        self.forget_selection();
+        self.scope_at_first();
+        if self.held.is_empty() {
+            self.panel = None;
+            self.stage = Stage::SignedOut { why: None };
+        }
+        let account = Account { address: address.to_owned() };
+        let file = places::mail(address);
+        let done = cx.background_executor().spawn(async move {
+            if let Ok(Some(token)) = wayemail_auth::load(&account) {
+                wayemail_auth::revoke(&token).map_err(|_| "Google couldn't be told. Take Wayemail's access away at myaccount.google.com/permissions")?;
+            }
+            wayemail_auth::forget(&account).ok();
+            // The sync may still be on its last command.
+            std::thread::sleep(Duration::from_millis(300));
+            if let Ok(file) = file {
+                for end in ["", "-wal", "-shm"] {
+                    let mut name = file.clone().into_os_string();
+                    name.push(end);
+                    std::fs::remove_file(name).ok();
+                }
+            }
+            Ok::<(), &str>(())
+        });
+        cx.spawn(async move |_, cx| {
+            let result = done.await;
+            cx.update(|cx| {
+                cx.show_toast(match result {
+                    Ok(()) => Toast::new("Account removed").kind(ToastKind::Success),
+                    Err(why) => Toast::new(why).kind(ToastKind::Warning).stays(Duration::from_secs(12)),
+                });
+            });
+        })
+        .detach();
+        self.read(cx);
+        cx.notify();
+    }
+
+    pub fn save_settings(&self, cx: &mut Context<Self>) {
         if let Err(error) = self.settings.save(&places::settings()) {
             cx.show_toast(Toast::new(format!("Settings couldn't be saved: {error}")).kind(ToastKind::Error));
         }
     }
 
-    /// Hears what the sync has to say.
+    /// Hears what the syncs have to say.
     fn listen(&mut self, cx: &mut Context<Self>) {
-        let Some(worker) = &self.worker else {
-            return;
-        };
-        let events: Vec<Event> = worker.events.try_iter().collect();
-        if events.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        for event in events {
-            match event {
-                Event::Changed => changed = true,
-                Event::Progress { done, total } => self.health = Health::First { done, total },
-                Event::Offline => self.health = Health::Offline,
-                Event::UpToDate => self.health = Health::Good,
-                Event::SignInAgain => self.health = Health::SignInAgain,
-                Event::NoKeyring => self.health = Health::NoKeyring,
-                Event::Problem(what) => self.health = Health::Problem(what.into()),
-                Event::ActionRefused { why, .. } => {
-                    cx.show_toast(Toast::new(format!("Gmail didn't do that: {why}")).kind(ToastKind::Warning));
+        let (mut changed, mut heard) = (false, false);
+        for at in 0..self.held.len() {
+            let before = self.held[at].health.clone();
+            for event in self.held[at].listen() {
+                match event {
+                    Event::Changed => changed = true,
+                    Event::ActionRefused { why, .. } => {
+                        cx.show_toast(Toast::new(format!("Gmail didn't do that: {why}")).kind(ToastKind::Warning));
+                    }
+                    _ => {}
                 }
             }
+            heard |= self.held[at].health != before;
         }
         if changed {
             self.read(cx);
         }
-        cx.notify();
+        if heard {
+            cx.notify();
+        }
     }
 
-    fn send(&self, command: Command) {
-        if let Some(worker) = &self.worker {
-            worker.commands.send(command).ok();
+    fn send(&self, account: usize, command: Command) {
+        if let Some(held) = self.held.get(account) {
+            held.send(command);
+        }
+    }
+
+    // --- Reading the stores ---
+
+    /// The accounts whose mail is shown.
+    pub fn shown_accounts(&self) -> Vec<usize> {
+        match self.scope {
+            Scope::Every => (0..self.held.len()).collect(),
+            Scope::One(at) => (at..self.held.len().min(at + 1)).collect(),
+        }
+    }
+
+    /// The one conversation that's open.
+    pub fn open_key(&self) -> Option<Key> {
+        match self.selected.len() {
+            1 => self.selected.iter().next().copied(),
+            _ => None,
         }
     }
 
     /// Reads the list, the counts and the open thread again, in the background. Asked for again
     /// meanwhile, it's done once more after that.
-    fn read(&mut self, cx: &mut Context<Self>) {
+    pub fn read(&mut self, cx: &mut Context<Self>) {
         if self.reading {
             self.read_again = true;
             return;
         }
-        let Some(reader) = self.reader.clone() else {
-            return;
-        };
         self.reading = true;
-        let (view, sort, selected) = (self.view.clone(), self.effective_sort(), self.selected);
-        let asked = (view.clone(), sort, selected);
+        let readers: Vec<_> = self.held.iter().map(|held| held.reader.clone()).collect();
+        let shown = self.shown_accounts();
+        let (view, sort, open) = (self.view.clone(), self.effective_sort(), self.open_key());
+        let asked = (self.scope, view.clone(), sort, open, readers.len());
         let kept: HashMap<u64, Arc<Readable>> = self
             .opened
             .iter()
@@ -370,20 +533,30 @@ impl Mail {
             let read = cx
                 .background_executor()
                 .spawn(async move {
-                    let store = reader.lock().unwrap_or_else(PoisonError::into_inner);
-                    read_store(&store, &view, sort, selected, &kept)
+                    let (mut lists, mut counts, mut opened) = (Vec::new(), Vec::new(), None);
+                    for (at, reader) in readers.iter().enumerate() {
+                        let store = reader.lock().unwrap_or_else(PoisonError::into_inner);
+                        counts.push((store.unread_by_view()?, store.labels()?));
+                        if shown.contains(&at) {
+                            lists.push((at, store.list(&view, sort)?));
+                        }
+                        if let Some((account, thrid)) = open
+                            && account == at
+                        {
+                            opened = Some(read_thread(&store, view.folder(), thrid, &kept)?);
+                        }
+                    }
+                    Ok::<_, wayemail_store::Error>(Read { threads: merge(lists, sort), counts, opened })
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.reading = false;
-                let current = asked == (this.view.clone(), this.effective_sort(), this.selected);
+                let current = asked == (this.scope, this.view.clone(), this.effective_sort(), this.open_key(), this.held.len());
                 this.unreadable = None;
                 match read {
                     Ok(read) if current => this.show(read, cx),
                     Ok(_) => this.read_again = true,
-                    Err(error) => {
-                        this.unreadable = Some(format!("The mail kept here can't be read: {error}").into());
-                    }
+                    Err(error) => this.unreadable = Some(format!("The mail kept here can't be read: {error}").into()),
                 }
                 if std::mem::take(&mut this.read_again) {
                     this.read(cx);
@@ -397,19 +570,26 @@ impl Mail {
 
     fn show(&mut self, read: Read, cx: &mut Context<Self>) {
         self.threads = read.threads;
-        self.unread = read.unread;
-        self.labels = read.labels;
+        for (held, (unread, labels)) in self.held.iter_mut().zip(read.counts) {
+            (held.unread, held.labels) = (unread, labels);
+        }
         self.listed = true;
         self.rows.clear();
         let Some(messages) = read.opened else {
+            if self.selected.len() > 1 {
+                // What left the list isn't done anything to any more.
+                let there: HashSet<Key> = self.threads.iter().copied().collect();
+                self.selected.retain(|key| there.contains(key));
+            }
             return;
         };
         if messages.is_empty() {
             // Gone at Google meanwhile.
-            self.selected = None;
-            self.opened.clear();
-            return;
+            return self.forget_selection();
         }
+        let Some((account, _)) = self.open_key() else {
+            return;
+        };
         let first_unread = messages.iter().position(|(header, ..)| !header.seen);
         let newest = messages.len() - 1;
         let before = std::mem::take(&mut self.opened);
@@ -434,7 +614,7 @@ impl Mail {
         for opened in &self.opened {
             let asked = before.iter().any(|known| known.header.msgid == opened.header.msgid);
             if opened.unfolded && opened.body.is_none() && !asked {
-                self.send(Command::Fetch(opened.header.msgid));
+                self.send(account, Command::Fetch(opened.header.msgid));
             }
         }
         if std::mem::take(&mut self.mark_read) {
@@ -448,137 +628,328 @@ impl Mail {
     }
 
     /// The row of a thread, read when it's about to be drawn.
-    pub fn row(&mut self, thrid: u64) -> Option<ThreadRow> {
-        if !self.rows.contains_key(&thrid) {
-            let row = self.store.as_ref()?.rows(&[thrid]).ok()?.pop()?;
-            self.rows.insert(thrid, row);
+    pub fn row(&mut self, key: Key) -> Option<ThreadRow> {
+        if !self.rows.contains_key(&key) {
+            let row = self.held.get(key.0)?.store.rows(self.view.folder(), &[key.1]).ok()?.pop()?;
+            self.rows.insert(key, row);
         }
-        self.rows.get(&thrid).cloned()
+        self.rows.get(&key).cloned()
     }
 
-    pub fn go(&mut self, view: View, cx: &mut Context<Self>) {
-        if self.view != view {
-            self.view = view;
+    // --- Going places ---
+
+    pub fn go(&mut self, scope: Scope, view: View, cx: &mut Context<Self>) {
+        if (self.scope, &self.view) != (scope, &view) {
+            (self.scope, self.view) = (scope, view);
             self.threads.clear();
+            self.rows.clear();
             self.listed = false;
-            self.close(cx);
+            self.forget_selection();
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         self.read(cx);
         cx.notify();
     }
 
-    pub fn open(&mut self, thrid: u64, cx: &mut Context<Self>) {
-        if self.selected != Some(thrid) {
+    pub fn forget_selection(&mut self) {
+        self.selected.clear();
+        (self.cursor, self.anchor) = (None, None);
+        self.mark_read = false;
+        self.opened.clear();
+    }
+
+    /// Selects one conversation, and opens it.
+    pub fn open(&mut self, key: Key, cx: &mut Context<Self>) {
+        if self.open_key() != Some(key) {
             self.opened.clear();
             self.reading_scroll.set_offset(point(px(0.), px(0.)));
         }
-        self.selected = Some(thrid);
+        self.selected = HashSet::from([key]);
+        (self.cursor, self.anchor) = (Some(key), Some(key));
         self.mark_read = true;
-        if let Some(at) = self.threads.iter().position(|thread| *thread == thrid) {
-            self.list_scroll.scroll_to_item(at, ScrollStrategy::Nearest);
-        }
+        self.scroll_to(key, ScrollStrategy::Nearest);
         self.read(cx);
         cx.notify();
     }
 
-    pub fn close(&mut self, cx: &mut Context<Self>) {
-        self.selected = None;
-        self.mark_read = false;
+    fn scroll_to(&self, key: Key, strategy: ScrollStrategy) {
+        if let Some(at) = self.threads.iter().position(|thread| *thread == key) {
+            self.list_scroll.scroll_to_item(at, strategy);
+        }
+    }
+
+    /// A click on a row: opens it; with Ctrl, selects it as well or not; with Shift, up to it.
+    pub fn clicked(&mut self, key: Key, control: bool, shift: bool, cx: &mut Context<Self>) {
+        if shift {
+            let place = |key: Option<Key>| self.threads.iter().position(|thread| Some(*thread) == key);
+            if let (Some(from), Some(to)) = (place(self.anchor.or(self.cursor)), place(Some(key))) {
+                self.selected = self.threads[from.min(to)..=from.max(to)].iter().copied().collect();
+                self.cursor = Some(key);
+                return self.selection_changed(cx);
+            }
+        }
+        if control {
+            if !self.selected.remove(&key) {
+                self.selected.insert(key);
+            }
+            (self.cursor, self.anchor) = (Some(key), Some(key));
+            return self.selection_changed(cx);
+        }
+        self.open(key, cx);
+    }
+
+    fn selection_changed(&mut self, cx: &mut Context<Self>) {
         self.opened.clear();
+        self.mark_read = false;
+        self.read(cx);
+        cx.notify();
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected = self.threads.iter().copied().collect();
+        self.panel = None;
+        self.selection_changed(cx);
+    }
+
+    pub fn unselect(&mut self, cx: &mut Context<Self>) {
+        self.forget_selection();
         cx.notify();
     }
 
     pub fn unfold(&mut self, at: usize, cx: &mut Context<Self>) {
+        let account = self.open_key().map_or(0, |key| key.0);
         if let Some(opened) = self.opened.get_mut(at) {
             opened.unfolded = !opened.unfolded;
             if opened.unfolded && opened.body.is_none() {
                 let msgid = opened.header.msgid;
-                self.send(Command::Fetch(msgid));
+                self.send(account, Command::Fetch(msgid));
             }
             cx.notify();
         }
     }
 
-    pub fn sort_by(&mut self, by: wayemail_store::Column, cx: &mut Context<Self>) {
-        let descending = if self.sort.by == by { !self.sort.descending } else { by == wayemail_store::Column::Date };
+    pub fn sort_by(&mut self, by: Column, cx: &mut Context<Self>) {
+        let descending = if self.sort.by == by { !self.sort.descending } else { by == Column::Date };
         self.sort = Sort { by, descending };
         self.read(cx);
         cx.notify();
     }
 
-    /// Does something to the selected thread.
+    // --- Doing things ---
+
+    /// Does something to the selected conversations.
     pub fn act(&mut self, verb: Verb, cx: &mut Context<Self>) {
-        if let Some(thrid) = self.selected {
-            self.act_on(thrid, verb, cx);
-        }
+        // In the order they're listed: that's the order it's sent in.
+        let keys: Vec<Key> = match self.selected.len() {
+            0 => return,
+            1 => self.selected.iter().copied().collect(),
+            _ => self.threads.iter().copied().filter(|key| self.selected.contains(key)).collect(),
+        };
+        self.act_on(keys, verb, cx);
     }
 
-    pub fn act_on(&mut self, thrid: u64, verb: Verb, cx: &mut Context<Self>) {
-        let Some(store) = &mut self.store else {
+    pub fn act_on(&mut self, keys: Vec<Key>, verb: Verb, cx: &mut Context<Self>) {
+        self.panel = None;
+        if keys.is_empty() || self.busy {
             return;
-        };
-        let done = store.messages(thrid).and_then(|messages| {
-            let actions = thread::actions(&messages, verb);
-            for (msgid, action) in &actions {
-                store.act(*msgid, *action)?;
-            }
-            Ok(!actions.is_empty())
-        });
-        match done {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                cx.show_toast(Toast::new(format!("That couldn't be done: {error}")).kind(ToastKind::Error));
-                return;
-            }
         }
-        self.send(Command::SyncNow);
-        self.rows.remove(&thrid);
-        let leaves = verb == Verb::Delete || (verb == Verb::Archive && self.view == View::Inbox);
-        if leaves {
-            let next = thread::after(&self.threads, thrid);
-            self.threads.retain(|thread| *thread != thrid);
-            if self.selected == Some(thrid) {
-                match next {
-                    Some(next) => return self.open(next, cx),
-                    None => self.close(cx),
+        let due = if verb.waits() { now() + UNDO.as_secs().cast_signed() } else { 0 };
+        let folder = self.view.folder();
+        if keys.len() <= MANY {
+            let mut done = Vec::new();
+            for account in 0..self.held.len() {
+                match act_in(&mut self.held[account].store, account, &keys, folder, &verb, due) {
+                    Ok(ids) if ids.is_empty() => {}
+                    Ok(ids) => done.push((account, ids)),
+                    Err(error) => {
+                        cx.show_toast(Toast::new(format!("That couldn't be done: {error}")).kind(ToastKind::Error));
+                        break;
+                    }
                 }
             }
-        } else if verb == Verb::Unread && self.selected == Some(thrid) {
+            return self.acted(keys, verb, done, cx);
+        }
+        // Thousands take seconds: not while the window waits.
+        self.busy = true;
+        let readers: Vec<_> = self.held.iter().map(|held| held.reader.clone()).collect();
+        cx.spawn(async move |this, cx| {
+            let (sent, doing) = (keys.clone(), verb.clone());
+            let done = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut done = Vec::new();
+                    for (account, reader) in readers.iter().enumerate() {
+                        let mut store = reader.lock().unwrap_or_else(PoisonError::into_inner);
+                        let ids = act_in(&mut store, account, &sent, folder, &doing, due)?;
+                        if !ids.is_empty() {
+                            done.push((account, ids));
+                        }
+                    }
+                    Ok::<_, wayemail_store::Error>(done)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match done {
+                    Ok(done) => this.acted(keys, verb, done, cx),
+                    Err(error) => {
+                        cx.show_toast(Toast::new(format!("That couldn't be done: {error}")).kind(ToastKind::Error));
+                        this.read(cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// After something was done here: tells the syncs, offers to undo it, and goes on to the next
+    /// conversation if the open one left.
+    fn acted(&mut self, keys: Vec<Key>, verb: Verb, done: Vec<(usize, Vec<i64>)>, cx: &mut Context<Self>) {
+        if done.is_empty() {
+            return;
+        }
+        for (account, _) in &done {
+            self.send(*account, Command::SyncNow);
+        }
+        if verb.waits() {
+            self.offer_undo(verb.done(keys.len()), Undo::Actions(done), cx);
+        } else if keys.len() > 1 {
+            cx.show_toast(Toast::new(verb.done(keys.len())).kind(ToastKind::Success));
+        }
+        self.left(&keys, verb.leaves(&self.view), cx);
+        if verb == Verb::Unread && keys.len() == 1 && self.open_key() == Some(keys[0]) {
             // Left open it would only be read again.
-            self.close(cx);
+            self.forget_selection();
         }
         self.read(cx);
         cx.notify();
     }
 
-    /// Star or unstar, read or unread: whichever isn't so yet.
-    pub fn toggle_star(&mut self, thrid: u64, cx: &mut Context<Self>) {
-        let starred = self.row(thrid).is_some_and(|row| row.starred);
-        self.act_on(thrid, if starred { Verb::Unstar } else { Verb::Star }, cx);
+    /// Takes conversations off the list at once, and goes on to the next.
+    fn left(&mut self, keys: &[Key], leave: bool, cx: &mut Context<Self>) {
+        for key in keys {
+            self.rows.remove(key);
+        }
+        if !leave {
+            return;
+        }
+        let gone: HashSet<Key> = keys.iter().copied().collect();
+        let next = thread::after(&self.threads, &|key| gone.contains(&key));
+        let open = self.open_key();
+        self.threads.retain(|key| !gone.contains(key));
+        if open.is_some_and(|open| gone.contains(&open)) {
+            match next {
+                Some(next) => self.open(next, cx),
+                None => self.forget_selection(),
+            }
+        } else if open.is_none() {
+            self.forget_selection();
+        }
     }
 
-    fn toggle_read(&mut self, thrid: u64, cx: &mut Context<Self>) {
-        let unread = self.row(thrid).is_some_and(|row| row.unread > 0);
-        self.act_on(thrid, if unread { Verb::Read } else { Verb::Unread }, cx);
+    fn offer_undo(&mut self, text: String, undo: Undo, cx: &mut Context<Self>) {
+        self.undo.push(undo.clone());
+        let this = cx.entity().downgrade();
+        cx.show_toast(Toast::new(text).kind(ToastKind::Success).stays(UNDO).action("Undo", move |_, cx| {
+            this.update(cx, |this, cx| this.undo_it(undo.clone(), cx)).ok();
+        }));
+    }
+
+    /// Undoes the last thing that still can be.
+    fn undo_last(&mut self, cx: &mut Context<Self>) {
+        if let Some(undo) = self.undo.pop() {
+            self.undo_it(undo, cx);
+        }
+    }
+
+    fn undo_it(&mut self, undo: Undo, cx: &mut Context<Self>) {
+        let mut undone = 0;
+        match undo {
+            Undo::Actions(done) => {
+                for (account, ids) in done {
+                    if let Some(held) = self.held.get_mut(account) {
+                        undone += held.store.undo(&ids).unwrap_or(0);
+                    }
+                }
+            }
+            Undo::Snooze(keys) => {
+                for (account, thrid) in keys {
+                    if let Some(held) = self.held.get_mut(account) {
+                        undone += usize::from(held.store.snooze(thrid, None).is_ok());
+                    }
+                }
+            }
+        }
+        let toast = match undone {
+            0 => Toast::new("It's too late to undo that").kind(ToastKind::Info),
+            _ => Toast::new("Undone").kind(ToastKind::Success),
+        };
+        cx.show_toast(toast);
+        self.read(cx);
+        cx.notify();
+    }
+
+    /// Takes the selected conversations out of the inbox until then.
+    pub fn snooze(&mut self, until: i64, shown: &str, cx: &mut Context<Self>) {
+        self.panel = None;
+        let keys: Vec<Key> = self.selected.iter().copied().collect();
+        for (account, thrid) in &keys {
+            if let Some(held) = self.held.get_mut(*account)
+                && let Err(error) = held.store.snooze(*thrid, Some(until))
+            {
+                cx.show_toast(Toast::new(format!("That couldn't be done: {error}")).kind(ToastKind::Error));
+                return;
+            }
+        }
+        self.offer_undo(format!("Snoozed until {shown}"), Undo::Snooze(keys.clone()), cx);
+        self.left(&keys, self.view == View::Inbox, cx);
+        self.read(cx);
+        cx.notify();
+    }
+
+    /// Star or unstar: whichever isn't so yet.
+    pub fn toggle_star(&mut self, key: Key, cx: &mut Context<Self>) {
+        let starred = self.row(key).is_some_and(|row| row.starred);
+        self.act_on(vec![key], if starred { Verb::Unstar } else { Verb::Star }, cx);
+    }
+
+    /// Whether any of the selected conversations is so.
+    pub fn any_selected(&mut self, is: impl Fn(&ThreadRow) -> bool) -> bool {
+        // A few tell enough: thousands may be selected.
+        let keys: Vec<Key> = self.selected.iter().copied().take(50).collect();
+        keys.into_iter().any(|key| self.row(key).is_some_and(|row| is(&row)))
     }
 
     /// Goes up or down the list.
-    fn step(&mut self, by: isize, cx: &mut Context<Self>) {
-        let at = self.selected.and_then(|thrid| self.threads.iter().position(|thread| *thread == thrid));
+    fn step(&mut self, by: isize, shift: bool, cx: &mut Context<Self>) {
+        let at = self.cursor.and_then(|key| self.threads.iter().position(|thread| *thread == key));
         let next = match at {
             Some(at) => at.saturating_add_signed(by).min(self.threads.len().saturating_sub(1)),
             None => 0,
         };
-        if let Some(&thrid) = self.threads.get(next)
-            && self.selected != Some(thrid)
-        {
-            self.open(thrid, cx);
+        let Some(&key) = self.threads.get(next) else {
+            return;
+        };
+        if shift {
+            self.clicked(key, false, true, cx);
+            self.scroll_to(key, ScrollStrategy::Nearest);
+        } else if self.open_key() != Some(key) {
+            self.open(key, cx);
         }
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // What's typed in a field of a panel is that field's.
+        if !self.focus.is_focused(window) {
+            if event.keystroke.key == "escape" {
+                window.focus(&self.focus, cx);
+                self.panel = None;
+                cx.notify();
+            }
+            return;
+        }
         let keys = &event.keystroke.modifiers;
         let typed = event.keystroke.key_char.as_deref();
         let key = event.keystroke.key.as_str();
@@ -587,266 +958,197 @@ impl Mail {
         if event.is_held && !matches!(key, "j" | "k" | "up" | "down") {
             return;
         }
-        if keys.control || keys.alt || keys.platform {
-            if keys.control && key == "r" {
-                self.refresh(cx);
+        if keys.control {
+            match key {
+                "=" | "+" => self.zoom(1, window, cx),
+                "-" => self.zoom(-1, window, cx),
+                "0" => self.zoom(0, window, cx),
+                "a" => self.select_all(cx),
+                "z" => self.undo_last(cx),
+                "r" => self.refresh(cx),
+                _ => {}
             }
             return;
         }
-        if !matches!(self.stage, Stage::Mail) {
+        if keys.alt || keys.platform || !matches!(self.stage, Stage::Mail) {
             return;
         }
         match (typed, key) {
             (Some("#"), _) | (_, "delete") => self.act(Verb::Delete, cx),
+            (Some("!"), _) => self.act(Verb::Spam, cx),
+            (Some("I"), _) => self.act(Verb::Read, cx),
+            (Some("U"), _) => self.act(Verb::Unread, cx),
             (_, "e") => self.act(Verb::Archive, cx),
             (_, "s") => {
-                if let Some(thrid) = self.selected {
-                    self.toggle_star(thrid, cx);
+                let starred = self.any_selected(|row| row.starred);
+                self.act(if starred { Verb::Unstar } else { Verb::Star }, cx);
+            }
+            (_, "z") => self.undo_last(cx),
+            (_, "l") if !self.selected.is_empty() => self.toggle_panel(Panel::Labels, cx),
+            (_, "b") if !self.selected.is_empty() => self.toggle_panel(Panel::Snooze, cx),
+            (_, "x") => {
+                if let Some(cursor) = self.cursor {
+                    self.clicked(cursor, true, false, cx);
                 }
             }
-            (_, "j" | "down") => self.step(1, cx),
-            (_, "k" | "up") => self.step(-1, cx),
+            (_, "j" | "down") => self.step(1, keys.shift, cx),
+            (_, "k" | "up") => self.step(-1, keys.shift, cx),
             // Opens the first one if none is.
-            (_, "o" | "enter") if self.selected.is_none() => self.step(0, cx),
+            (_, "o" | "enter") => match self.cursor {
+                Some(key) => self.open(key, cx),
+                None => self.step(0, false, cx),
+            },
             (_, "f5") => self.refresh(cx),
-            (_, "escape") if self.menu.is_some() || self.settings_open => {
-                self.menu = None;
-                self.settings_open = false;
-                cx.notify();
-            }
-            (_, "escape") => self.close(cx),
+            (_, "escape") if self.panel.is_some() => self.toggle_panel(Panel::Settings, cx),
+            (_, "escape") => self.unselect(cx),
             _ => {}
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.send(Command::SyncNow);
+    /// The whole window one step bigger or smaller, or back to its size (`by` 0), as Wayplorer's.
+    pub fn zoom(&mut self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let near = |zoom: &f32| (zoom - self.settings.zoom).abs() < 0.01;
+        let now = ZOOMS.iter().position(near).unwrap_or(3) as i32;
+        self.settings.zoom = match by {
+            0 => 1.,
+            by => ZOOMS[(now + by).clamp(0, ZOOMS.len() as i32 - 1) as usize],
+        };
+        self.save_settings(cx);
+        window.set_zoom(self.settings.zoom, cx);
+        cx.notify();
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        for held in &self.held {
+            held.send(Command::SyncNow);
+        }
         self.read(cx);
     }
 
-    fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+    /// Opens a panel, or closes whichever is open.
+    pub fn toggle_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        let just = self.closed.take().is_some_and(|(closed, at)| closed == panel && at.elapsed() < Duration::from_millis(400));
+        self.panel = if self.panel.is_some() || just { None } else { Some(panel) };
+        self.editing = None;
+        cx.notify();
+    }
+
+    /// A click outside the panel.
+    pub fn close_panel(&mut self) {
+        self.closed = self.panel.take().map(|panel| (panel, Instant::now()));
+    }
+
+    pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
         self.settings.layout = layout;
         self.save_settings(cx);
         // Rows are of another height, so the place in the list is found again.
-        if let Some(at) = self.selected.and_then(|thrid| self.threads.iter().position(|thread| *thread == thrid)) {
-            self.list_scroll.scroll_to_item(at, ScrollStrategy::Center);
+        if let Some(key) = self.cursor {
+            self.scroll_to(key, ScrollStrategy::Center);
         }
         self.read(cx);
         cx.notify();
     }
 
-    pub fn open_menu(&mut self, at: Point<Pixels>, thrid: u64, cx: &mut Context<Self>) {
-        self.menu = Some((at, thrid));
+    // --- Resizing ---
+
+    /// How wide the sidebar and the list are, leaving room to read beside them.
+    pub fn sidebar_width(&self) -> f32 {
+        match self.settings.layout {
+            Layout::SlimSidebar => 52.,
+            _ => self.settings.sidebar_width.min(self.width * 0.4),
+        }
+    }
+
+    pub fn list_width(&self) -> f32 {
+        let room = self.width - self.sidebar_width() - 2. * EDGE;
+        self.settings.list_width.min(room - 240.).max(160.)
+    }
+
+    fn start_resize(&mut self, what: Resize, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.resizing = Some(match what {
+            Resize::Sidebar => (what, f32::from(event.position.x), self.sidebar_width()),
+            Resize::List => (what, f32::from(event.position.x), self.list_width()),
+            Resize::Height => (what, f32::from(event.position.y), self.settings.list_height * self.panes_height()),
+        });
+        cx.stop_propagation();
         cx.notify();
     }
 
-    fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let selected = self.selected;
-        let row = selected.and_then(|thrid| self.row(thrid));
-        let starred = row.as_ref().is_some_and(|row| row.starred);
-        let button = |id: &'static str, icon, label: &'static str| {
-            Button::icon_only(id, icon, label)
-                .style(ButtonStyle::Plain)
-                .disabled(selected.is_none())
+    fn panes_height(&self) -> f32 {
+        (self.height - 38.).max(1.)
+    }
+
+    fn resize(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((what, from, size)) = self.resizing else {
+            return;
         };
-        let has_archive = self.view == View::Inbox || self.opened.iter().any(|opened| opened.header.labels.iter().any(|label| label == "\\Inbox"));
+        // The button let go outside the window, where its release never reaches us.
+        if event.pressed_button != Some(MouseButton::Left) {
+            return self.end_resize(cx);
+        }
+        let to = match what {
+            Resize::Height => f32::from(event.position.y),
+            _ => f32::from(event.position.x),
+        };
+        let new = size + to - from;
+        match what {
+            Resize::Sidebar => self.settings.sidebar_width = new.clamp(settings::SIDEBAR.0, settings::SIDEBAR.1),
+            Resize::List => self.settings.list_width = new.clamp(settings::LIST.0, settings::LIST.1),
+            Resize::Height => self.settings.list_height = (new / self.panes_height()).clamp(0.15, 0.85),
+        }
+        cx.notify();
+    }
+
+    fn end_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing.take().is_some() {
+            self.save_settings(cx);
+            cx.notify();
+        }
+    }
+
+    /// The strip between two panes, dragged to resize them. A double click puts it back.
+    fn edge(&self, what: Resize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (accent, line) = (theme.accent, theme.separator);
+        let dragging = self.resizing.is_some_and(|(resizing, ..)| resizing == what);
+        // The sidebar has a color of its own: no line is needed there.
+        let still = if what == Resize::Sidebar { clear(accent) } else { line };
+        let (id, group) = match what {
+            Resize::Sidebar => ("sidebar-edge", "sidebar-edge-group"),
+            Resize::List => ("list-edge", "list-edge-group"),
+            Resize::Height => ("height-edge", "height-edge-group"),
+        };
+        let flat = what == Resize::Height;
         div()
-            .flex()
+            .id(id)
             .flex_none()
-            .items_center()
-            .gap_1()
-            .h(px(38.))
-            .px_2()
-            .child(
-                button("archive", icons::ARCHIVE, "Archive")
-                    .disabled(selected.is_none() || !has_archive)
-                    .on_click(cx.listener(|this, _, _, cx| this.act(Verb::Archive, cx))),
-            )
-            .child(button("delete", icons::TRASH, "Delete").on_click(cx.listener(|this, _, _, cx| this.act(Verb::Delete, cx))))
-            .child(
-                button("star", icons::STAR, if starred { "Remove star" } else { "Star" }).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if let Some(thrid) = selected {
-                            this.toggle_star(thrid, cx);
-                        }
-                    },
-                )),
-            )
-            .child(
-                button("unread", icons::MAIL, "Mark as unread").on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(thrid) = selected {
-                        this.toggle_read(thrid, cx);
-                    }
-                })),
-            )
-            .child(div().flex_1().min_w_0())
-            .child(self.status(cx))
-            .child(
-                Button::icon_only("refresh", icons::REFRESH, "Look for new mail")
-                    .style(ButtonStyle::Plain)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-            )
+            .flex()
+            .justify_center()
+            .group(group)
+            .map(|this| if flat { this.h(px(EDGE)).w_full().flex_col().cursor_row_resize() } else { this.w(px(EDGE)).h_full().cursor_col_resize() })
             .child(
                 div()
-                    .relative()
-                    .child(
-                        Button::icon_only("settings", icons::SETTINGS, "Settings")
-                            .style(ButtonStyle::Plain)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = !this.settings_open;
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.settings_open, |this| this.child(self.settings_panel(cx))),
+                    .map(|this| if flat { this.h(px(1.)).w_full() } else { this.w(px(1.)).h_full() })
+                    .bg(if dragging { accent } else { still })
+                    .group_hover_style(group, move |style| style.bg(accent))
+                    .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out))),
             )
-    }
-
-    /// How the sync is doing, when there's something to say.
-    fn status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let secondary = cx.theme().secondary_label;
-        let line = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .pr_2()
-            .text_size(px(12.))
-            .text_color(secondary);
-        let text = |text: SharedString| div().min_w_0().truncate().child(text);
-        if let Some(what) = &self.unreadable {
-            return line.child(text(what.clone()));
-        }
-        match &self.health {
-            Health::Good => line,
-            Health::NoKeyring => line
-                .child(text("Your sign-in is in the keyring, which is locked or missing".into()))
-                .child(
-                    Button::new("try-keyring", "Try again")
-                        .size(ButtonSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| this.begin(cx))),
-                ),
-            Health::First { done, total } => line
-                .child(Spinner::new("syncing").size(ButtonSize::Mini))
-                .child(text(format!("Getting your mail: {done} of {total}").into())),
-            Health::Offline => line
-                .child(svg().data(icons::OFFLINE).size(px(14.)).flex_none().text_color(secondary))
-                .child(text("Offline. What you do is sent when you're back".into())),
-            Health::Problem(what) => line.child(text(what.clone())),
-            Health::SignInAgain => line.child(text("Google asks you to sign in again".into())).child(
-                Button::new("sign-in-again", "Sign in")
-                    .style(ButtonStyle::Prominent)
-                    .size(ButtonSize::Small)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let only = this.settings.account.clone().map(|address| Account { address });
-                        this.sign_in(only, cx);
-                    })),
-            ),
-        }
-    }
-
-    fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let (this, closing) = (cx.entity().downgrade(), cx.entity().downgrade());
-        let picked = Layout::ALL.iter().position(|layout| *layout == self.settings.layout).unwrap_or(0);
-        let heading = |text: &'static str| div().text_size(px(12.)).text_color(theme.secondary_label).child(text);
-        let panel = div()
-            .id("settings-panel")
-            .w(px(348.))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .rounded(px(14.))
-            .rounded_smoothing(1.)
-            .bg(theme.glass)
-            .backdrop_blur(px(30.))
-            .border_1()
-            .border_color(theme.separator)
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down_out(move |_, _, cx| {
-                closing
-                    .update(cx, |this, cx| {
-                        this.settings_open = false;
-                        cx.notify();
-                    })
-                    .ok();
-            })
-            .child(heading("Layout"))
-            .child(
-                SegmentedControl::new("layout", Layout::ALL.map(Layout::name), picked)
-                    .segment_width(106.)
-                    .label("Layout")
-                    .on_pick(move |at, _, cx| {
-                        this.update(cx, |this, cx| this.set_layout(Layout::ALL[at], cx)).ok();
-                    }),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    if event.click_count == 2 {
+                        let new = Settings::default();
+                        match what {
+                            Resize::Sidebar => this.settings.sidebar_width = new.sidebar_width,
+                            Resize::List => this.settings.list_width = new.list_width,
+                            Resize::Height => this.settings.list_height = new.list_height,
+                        }
+                        this.save_settings(cx);
+                        return cx.notify();
+                    }
+                    this.start_resize(what, event, cx);
+                }),
             )
-            .child(div().pt_1().child(heading("Account")))
-            .child(div().truncate().child(SharedString::from(self.settings.account.clone().unwrap_or_default())))
-            .child(div().flex().child(Button::new("another-account", "Use another account").on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.settings_open = false;
-                    this.sign_in(None, cx);
-                },
-            ))));
-        div().absolute().bottom_0().right_0().child(
-            deferred(
-                anchored()
-                    .anchor(Anchor::TopRight)
-                    .offset(point(px(0.), px(8.)))
-                    .snap_to_window_with_margin(px(8.))
-                    .child(panel),
-            )
-            .priority(2_000),
-        )
-    }
-
-    fn menu_view(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (at, thrid) = self.menu?;
-        let row = self.row(thrid)?;
-        let (this, closing) = (cx.entity().downgrade(), cx.entity().downgrade());
-        let item = |label: &'static str, icon, verb| {
-            let this = this.clone();
-            MenuItem::new(label, move |_, cx| {
-                this.update(cx, |this, cx| {
-                    this.menu = None;
-                    this.act_on(thrid, verb, cx);
-                    cx.notify();
-                })
-                .ok();
-            })
-            .icon(icon)
-        };
-        let mut items = Vec::new();
-        if self.view == View::Inbox {
-            items.push(item("Archive", icons::ARCHIVE, Verb::Archive));
-        }
-        items.push(match row.unread {
-            0 => item("Mark as unread", icons::MAIL, Verb::Unread),
-            _ => item("Mark as read", icons::MAIL_OPEN, Verb::Read),
-        });
-        items.push(match row.starred {
-            true => item("Remove star", icons::STAR, Verb::Unstar),
-            false => item("Star", icons::STAR, Verb::Star),
-        });
-        items.push(item("Delete", icons::TRASH, Verb::Delete));
-        Some(
-            div().absolute().left(at.x).top(at.y - px(8.)).child(
-                Menu::new("thread-menu")
-                    .placement(MenuPlacement::Below)
-                    .align(MenuAlign::Start)
-                    .max_height(self.height * 0.65 - 12.)
-                    .items(items)
-                    .on_dismiss(move |_, cx| {
-                        closing
-                            .update(cx, |this, cx| {
-                                this.menu = None;
-                                cx.notify();
-                            })
-                            .ok();
-                    }),
-            ),
-        )
     }
 
     /// What's shown in place of the mail, while there's none to show.
@@ -894,34 +1196,54 @@ impl Mail {
     }
 }
 
-fn read_store(
+/// Does something to those of the threads that are in one account.
+fn act_in(store: &mut Store, account: usize, keys: &[Key], folder: Folder, verb: &Verb, due: i64) -> wayemail_store::Result<Vec<i64>> {
+    let mut actions = Vec::new();
+    for (_, thrid) in keys.iter().filter(|key| key.0 == account) {
+        actions.extend(thread::actions(&store.messages(folder, *thrid)?, verb));
+    }
+    // The same kind one after another, so that they're sent as few commands.
+    store.act(&actions, due)
+}
+
+fn read_thread(
     store: &Store,
-    view: &View,
-    sort: Sort,
-    selected: Option<u64>,
+    folder: Folder,
+    thrid: u64,
     kept: &HashMap<u64, Arc<Readable>>,
-) -> wayemail_store::Result<Read> {
-    let opened = match selected {
-        None => None,
-        Some(thrid) => {
-            let mut messages = Vec::new();
-            for header in store.messages(thrid)? {
-                let body = match kept.get(&header.msgid) {
-                    Some(body) => Some(body.clone()),
-                    None => store.body(header.msgid)?.map(|raw| Arc::new(readable(&raw))),
-                };
-                let lacks_body = body.is_none() && store.lacks_body(header.msgid)?;
-                messages.push((header, body, lacks_body));
-            }
-            Some(messages)
+) -> wayemail_store::Result<Vec<ReadMessage>> {
+    let mut messages = Vec::new();
+    for header in store.messages(folder, thrid)? {
+        let body = match kept.get(&header.msgid) {
+            Some(body) => Some(body.clone()),
+            None => store.body(header.msgid)?.map(|raw| Arc::new(readable(&raw))),
+        };
+        let lacks_body = body.is_none() && store.lacks_body(header.msgid)?;
+        messages.push((header, body, lacks_body));
+    }
+    Ok(messages)
+}
+
+/// Puts several accounts' lists together, in one order.
+fn merge(mut lists: Vec<(usize, Vec<Place>)>, sort: Sort) -> Vec<Key> {
+    if lists.len() == 1 {
+        let (account, list) = lists.remove(0);
+        return list.into_iter().map(|place| (account, place.thrid)).collect();
+    }
+    let mut all: Vec<(usize, Place)> =
+        lists.into_iter().flat_map(|(account, list)| list.into_iter().map(move |place| (account, place))).collect();
+    if sort.by != Column::Date {
+        for (_, place) in &mut all {
+            place.text = place.text.to_lowercase();
         }
-    };
-    Ok(Read {
-        threads: store.thread_ids(view, sort)?,
-        unread: store.unread_by_view()?,
-        labels: store.labels()?,
-        opened,
-    })
+    }
+    // Stable, and each list is in order already.
+    all.sort_by(|(_, one), (_, other)| {
+        let order = one.text.cmp(&other.text);
+        let order = if sort.by == Column::Date { one.date.cmp(&other.date) } else { order };
+        if sort.descending { order.reverse() } else { order }
+    });
+    all.into_iter().map(|(account, place)| (account, place.thrid)).collect()
 }
 
 /// The same color, unseen: for fading in from.
@@ -936,7 +1258,6 @@ impl Render for Mail {
         let size = window.viewport_size();
         (self.width, self.height) = (f32::from(size.width), f32::from(size.height));
         let theme = cx.theme();
-        let separator = theme.separator;
         let root = div()
             .relative()
             .size_full()
@@ -953,36 +1274,44 @@ impl Render for Mail {
         }
         let below = self.settings.layout == Layout::ReadingBelow;
         let sidebar = self.sidebar(cx).into_any_element();
-        let sidebar_width = if self.settings.layout == Layout::SlimSidebar { 52. } else { 210. };
         let list = self.list(cx).into_any_element();
         let reading = self.reading(cx).into_any_element();
         let panes = div().flex_1().min_w_0().min_h_0().flex().bg(theme.content).overflow_hidden();
         let panes = if below {
+            let height = self.settings.list_height * self.panes_height();
             panes
                 .flex_col()
-                .child(div().flex_none().h(px((self.height - 38.) * 0.42)).child(list))
-                .child(div().flex_none().h(px(1.)).bg(separator))
+                .child(div().flex_none().h(px(height)).child(list))
+                .child(self.edge(Resize::Height, cx))
         } else {
-            let width = ((self.width - sidebar_width) * 0.4).clamp(220., 340.);
             panes
-                .child(div().flex_none().w(px(width)).h_full().child(list))
-                .child(div().flex_none().w(px(1.)).h_full().bg(separator))
+                .child(div().flex_none().w(px(self.list_width())).h_full().child(list))
+                .child(self.edge(Resize::List, cx))
         }
         .child(div().flex_1().min_w_0().min_h_0().child(reading));
-        root.child(self.toolbar(cx))
-            .child(div().flex_1().min_h_0().flex().child(sidebar).child(panes))
-            .children(self.menu_view(cx))
-            .child(toasts().placement(ToastPlacement::Bottom))
+        let slim = self.settings.layout == Layout::SlimSidebar;
+        root.when(self.resizing.is_some(), |this| {
+            this.map(|this| if below && matches!(self.resizing, Some((Resize::Height, ..))) { this.cursor_row_resize() } else { this.cursor_col_resize() })
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.resize(event, cx)))
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_resize(cx)))
+        })
+        .child(self.toolbar(cx))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(sidebar)
+                .when(!slim, |this| this.child(self.edge(Resize::Sidebar, cx)))
+                .child(panes),
+        )
+        .children(self.menu_view(cx))
+        .children(self.removing_alert(cx))
+        .child(toasts().placement(ToastPlacement::Bottom))
     }
 }
 
-impl Drop for Mail {
-    fn drop(&mut self) {
-        self.send(Command::Stop);
-    }
-}
-
-pub fn open(demo: Option<PathBuf>, cx: &mut App) {
+pub fn open(mail: &Entity<Mail>, cx: &mut App) {
     use waykit::{Bounds, WindowBounds, WindowOptions, size};
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
@@ -990,8 +1319,34 @@ pub fn open(demo: Option<PathBuf>, cx: &mut App) {
         app_id: Some("wayemail".into()),
         ..Default::default()
     };
-    if let Err(error) = cx.open_window(options, |window, cx| cx.new(|cx| Mail::new(demo, window, cx))) {
+    let shown = mail.clone();
+    let opened = cx.open_window(options, move |window, cx| {
+        let (zoom, focus) = (shown.read(cx).settings.zoom, shown.read(cx).focus.clone());
+        if (zoom - 1.).abs() > 0.001 {
+            window.set_zoom(zoom, cx);
+        }
+        window.focus(&focus, cx);
+        shown
+    });
+    if let Err(error) = opened {
         eprintln!("wayemail: the window couldn't be opened: {error}");
         cx.quit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accounts_lists_are_put_together_in_order() {
+        let list = |places: &[(u64, i64, &str)]| -> Vec<Place> {
+            places.iter().map(|(thrid, date, text)| Place { thrid: *thrid, date: *date, text: (*text).into() }).collect()
+        };
+        let by_date = || vec![(0, list(&[(1, 90, ""), (2, 10, "")])), (1, list(&[(1, 50, "")]))];
+        assert_eq!(merge(by_date(), Sort::default()), [(0, 1), (1, 1), (0, 2)]);
+        let by_name = vec![(0, list(&[(1, 0, "Ann"), (2, 0, "cy")])), (1, list(&[(3, 0, "bob")]))];
+        assert_eq!(merge(by_name, Sort { by: Column::From, descending: false }), [(0, 1), (1, 3), (0, 2)]);
+        assert_eq!(merge(vec![], Sort::default()), []);
     }
 }

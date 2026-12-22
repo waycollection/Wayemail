@@ -1,11 +1,17 @@
 //! Made-up mail, to look at the window without anyone's own: `wayemail --demo`, in debug builds.
 
-use wayemail_store::{Header, Store};
+use wayemail_store::{Folder, Header, Store};
 
-pub fn store() -> std::path::PathBuf {
+/// Two accounts' stores, or as many as `WAYEMAIL_ACCOUNTS` says.
+pub fn stores() -> Vec<(String, std::path::PathBuf)> {
+    let count = std::env::var("WAYEMAIL_ACCOUNTS").ok().and_then(|count| count.parse().ok()).unwrap_or(2);
+    ["me@example.com", "work@example.com"].into_iter().take(count).map(|address| (address.into(), store(address))).collect()
+}
+
+fn store(address: &str) -> std::path::PathBuf {
     let folder = std::env::temp_dir().join(format!("wayemail-demo-{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("a folder for the demo");
-    let file = folder.join("mail.db");
+    let file = folder.join(format!("{address}.db"));
     let mut store = Store::open(&file).expect("a store for the demo");
     let now = jiff::Timestamp::now().as_second();
     let hike = "Morning! We are taking the ridge trail, about four hours with a stop for lunch at the top.\n\nMeet at the north car park at 8:00. Bring water and a warm layer, it gets windy after the trees end. The map is attached, and so is the bus timetable if you would rather not drive.\n\nLina";
@@ -24,7 +30,13 @@ pub fn store() -> std::path::PathBuf {
         ("", "", "", 9000, false, false, ""),
     ];
     let pdf = "\r\n--b\r\nContent-Type: application/pdf; name=\"ridge-trail.pdf\"\r\nContent-Disposition: attachment\r\n\r\n12345\r\n--b--\r\n";
+    // The second account has less, at other times.
+    let second = address.starts_with("work");
     for (at, (from, subject, text, hours, unread, starred, label)) in (1_u32..).zip(mail) {
+        if second && at % 3 != 2 {
+            continue;
+        }
+        let hours = hours + i64::from(second) * 3;
         let labels = [if from == "Pine & Oak" { "\\Important" } else { "\\Inbox" }, "\\Inbox", label];
         let header = |msgid: u32, date| Header {
             msgid: msgid.into(),
@@ -42,13 +54,25 @@ pub fn store() -> std::path::PathBuf {
             has_attachment: at == 1 || at == 7,
         };
         let raw = format!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}{}", if at == 1 { pdf } else { "\r\n--b--\r\n" });
-        store.put_headers(&[header(at, now - hours * 3600)]).expect("demo mail");
+        store.put_headers(Folder::AllMail, &[header(at, now - hours * 3600)]).expect("demo mail");
         store.put_body(at.into(), raw.as_bytes(), &wayemail_sync::snippet(text)).expect("demo mail");
         if at == 1 {
             let mine = Header { from_name: "Me".into(), seen: true, starred: false, has_attachment: false, ..header(100, now - 90_000) };
-            store.put_headers(&[mine]).expect("demo mail");
+            store.put_headers(Folder::AllMail, &[mine]).expect("demo mail");
             store.put_body(100, b"Subject: x\r\n\r\nSaturday looks clear. Which trail are we taking?", "Saturday looks clear. Which trail are we taking?").expect("demo mail");
         }
+    }
+    if std::env::var_os("WAYEMAIL_COUNT").is_some() {
+        let many = (1000..6000).map(|msgid| Header {
+            msgid: msgid.into(),
+            thrid: msgid.into(),
+            uid: msgid,
+            subject: format!("Message {msgid}"),
+            date: now - i64::from(msgid) * 60,
+            labels: vec!["\\Inbox".into()],
+            ..Default::default()
+        });
+        store.put_headers(Folder::AllMail, &many.collect::<Vec<_>>()).expect("demo mail");
     }
     file
 }

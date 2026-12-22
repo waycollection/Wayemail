@@ -43,13 +43,17 @@ fn first(text: &str, most: usize) -> &str {
 impl Mail {
     pub fn reading(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let secondary = cx.theme().secondary_label;
-        let Some(newest) = self.opened.last() else {
-            let text = if self.selected.is_none() && !self.threads.is_empty() { "No conversation selected" } else { "" };
+        if self.opened.is_empty() {
+            let text = match self.selected.len() {
+                0 if self.threads.is_empty() => String::new(),
+                0 => "No conversation selected".into(),
+                1 => String::new(),
+                selected => format!("{selected} conversations selected"),
+            };
             return div().size_full().flex().items_center().justify_center().text_color(secondary).child(text);
-        };
+        }
         let subject = Some(self.opened[0].header.subject.trim()).filter(|subject| !subject.is_empty());
         let subject = SharedString::from(subject.unwrap_or("No subject").to_owned());
-        let _ = newest;
         let now = jiff::Zoned::now();
         let messages: Vec<_> = self
             .opened

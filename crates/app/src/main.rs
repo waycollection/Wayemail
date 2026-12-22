@@ -4,18 +4,22 @@
 mod demo;
 mod fonts;
 mod format;
+mod held;
 mod icons;
 mod list;
 mod once;
+mod panel;
 mod places;
 mod reading;
 mod settings;
 mod sidebar;
 mod thread;
+mod tip;
+mod toolbar;
 mod window;
 
 use std::path::PathBuf;
-use waykit::{App, QuitMode, Theme, application};
+use waykit::{App, QuitMode, Theme, application, prelude::*};
 
 fn main() {
     keep_crashes();
@@ -29,14 +33,15 @@ fn main() {
         return;
     }
     #[cfg(debug_assertions)]
-    let demo: Option<PathBuf> = (argument.as_deref() == Some("--demo")).then(demo::store);
+    let demo: Option<Vec<(String, PathBuf)>> = (argument.as_deref() == Some("--demo")).then(demo::stores);
     #[cfg(not(debug_assertions))]
-    let demo: Option<PathBuf> = None;
+    let demo: Option<Vec<(String, PathBuf)>> = None;
     application().with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
         // The same theme and fonts as Wayplorer.
         Theme::black().apply(cx);
         cx.text_system().set_default_family(Some(fonts::TEXT.into()));
-        window::open(demo, cx);
+        let mail = cx.new(|cx| window::Mail::new(demo, cx));
+        window::open(&mail, cx);
     });
 }
 

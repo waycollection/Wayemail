@@ -47,6 +47,15 @@ pub struct ThreadRow {
     pub has_attachment: bool,
 }
 
+/// A thread in a list, and what it's sorted by there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub thrid: u64,
+    pub date: i64,
+    /// The sender or the subject, when sorted by those.
+    pub text: String,
+}
+
 /// How far syncing has come.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncState {

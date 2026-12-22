@@ -1,6 +1,6 @@
 //! Reading and writing messages, and the views they show in.
 
-use crate::{Action, Column, Folder, Header, Result, Sort, Store, SyncState, ThreadRow, View, actions};
+use crate::{Action, Column, Folder, Header, Place, Result, Sort, Store, SyncState, ThreadRow, View, actions};
 use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
@@ -369,11 +369,16 @@ impl Store {
 
     /// The threads of a view, in order.
     pub fn thread_ids(&self, view: &View, sort: Sort) -> Result<Vec<u64>> {
+        Ok(self.list(view, sort)?.into_iter().map(|place| place.thrid).collect())
+    }
+
+    /// The same, with what they're ordered by: to put several accounts' together.
+    pub fn list(&self, view: &View, sort: Sort) -> Result<Vec<Place>> {
         let way = if sort.descending { "DESC" } else { "ASC" };
         // Where a query has one MAX, SQLite takes the other columns from that same row.
         let query = match sort.by {
             Column::Date => format!(
-                "SELECT thrid, MAX(date) AS newest FROM views WHERE label = ?1
+                "SELECT thrid, MAX(date) AS newest, '' FROM views WHERE label = ?1
                  GROUP BY thrid ORDER BY newest {way}, thrid {way}"
             ),
             Column::From | Column::Subject => {
@@ -382,7 +387,7 @@ impl Store {
                     _ => "subject",
                 };
                 format!(
-                    "SELECT thrid, text FROM (
+                    "SELECT thrid, newest, text FROM (
                          SELECT v.thrid AS thrid, MAX(v.date) AS newest, {by} AS text
                          FROM views v JOIN messages m ON m.msgid = v.msgid
                          WHERE v.label = ?1 GROUP BY v.thrid
@@ -392,7 +397,7 @@ impl Store {
         };
         self.db
             .prepare_cached(&query)?
-            .query_map([view.label()], |row| read_id(row, 0))?
+            .query_map([view.label()], |row| Ok(Place { thrid: read_id(row, 0)?, date: row.get(1)?, text: row.get(2)? }))?
             .collect()
     }
 

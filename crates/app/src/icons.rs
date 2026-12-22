@@ -64,3 +64,13 @@ outline!(
     OFFLINE,
     r#"<path d="M4 4l16 16M8 8.300A5.500 5.500 0 0 0 7 19h10M19.700 17.500A4 4 0 0 0 17.500 11 5.500 5.500 0 0 0 12 6.500"/>"#
 );
+outline!(
+    SPAM,
+    r#"<path d="M8.500 3.500h7l5 5v7l-5 5h-7l-5-5v-7z"/><path d="M12 8v4.500M12 15.800v.1"/>"#
+);
+outline!(CLOCK, r#"<circle cx="12" cy="12" r="8.500"/><path d="M12 7.500V12l3 2"/>"#);
+outline!(CHECK, r#"<path d="m5 12.500 4.500 4.500L19 7.500"/>"#);
+outline!(
+    MORE,
+    r#"<path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="2.600"/>"#
+);

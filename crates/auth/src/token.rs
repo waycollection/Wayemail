@@ -74,6 +74,21 @@ pub fn refresh(client: &ClientFile, token: &RefreshToken) -> Result<AccessToken,
     ))
 }
 
+/// Has Google forget that Wayemail was ever allowed in.
+pub fn revoke(token: &RefreshToken) -> Result<(), AuthError> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    // One it doesn't know any more is as good as revoked.
+    agent
+        .post("https://oauth2.googleapis.com/revoke")
+        .send_form([("token", token.0.as_str())])
+        .map(|_| ())
+        .map_err(|error| AuthError::Network(error.to_string()))
+}
+
 pub(crate) fn ask(client: &ClientFile, with: &[(&str, &str)]) -> Result<Reply, AuthError> {
     let network = |error: ureq::Error| AuthError::Network(error.to_string());
     let agent: ureq::Agent = ureq::Agent::config_builder()

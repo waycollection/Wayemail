@@ -1,23 +1,29 @@
 //! The sidebar: the account's views and labels, with words or, slim, as icons only.
 
 use crate::{
+    held::settings_of,
     icons,
-    settings::Layout,
-    window::{HOVER, Mail, clear},
+    settings::{COLORS, Layout},
+    tip::tip,
+    window::{HOVER, Mail, Scope, clear},
 };
 use wayemail_store::View;
 use waykit::{
-    ActiveTheme as _, Context, IntoElement, MotionDurationExt as _, Render, SharedString, Window,
-    components::hover_scrollbar, div, ease_in_out, prelude::*, px, svg,
+    ActiveTheme as _, AnyElement, Context, FontWeight, IntoElement, MotionDurationExt as _, SharedString,
+    components::hover_scrollbar, div, ease_in_out, prelude::*, px, rgb, svg,
 };
 
-const VIEWS: [(View, &str, &[u8]); 6] = [
+const VIEWS: [(View, &str, &[u8]); 10] = [
     (View::Inbox, "Inbox", icons::INBOX),
     (View::Starred, "Starred", icons::STAR),
+    (View::Snoozed, "Snoozed", icons::CLOCK),
     (View::Important, "Important", icons::IMPORTANT),
     (View::Sent, "Sent", icons::SEND),
     (View::Drafts, "Drafts", icons::DRAFT),
-    (View::AllMail, "All Mail", icons::ARCHIVE),
+    (View::Archived, "Archived", icons::ARCHIVE),
+    (View::AllMail, "All Mail", icons::MAIL),
+    (View::Spam, "Spam", icons::SPAM),
+    (View::Trash, "Trash", icons::TRASH),
 ];
 
 /// What a view is called.
@@ -28,117 +34,58 @@ pub fn name(view: &View) -> SharedString {
     }
 }
 
-/// What an icon without words is for, while the pointer is on it.
-struct Tip(SharedString);
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .px_2()
-            .py_1()
-            .rounded(px(7.))
-            .rounded_smoothing(1.)
-            .bg(theme.raised)
-            .border_1()
-            .border_color(theme.separator)
-            .text_size(px(12.))
-            .text_color(theme.label)
-            .child(self.0.clone())
-    }
-}
-
 impl Mail {
     pub fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let slim = self.settings.layout == Layout::SlimSidebar;
-        let (active, hover, accent, label, secondary) =
-            (theme.control_active, theme.control_hover, theme.accent_hover, theme.label, theme.secondary_label);
-        let item = |id: (&'static str, usize), view: View, text: SharedString, icon: &'static [u8], depth: usize, cx: &mut Context<Self>| {
-            let here = self.view == view;
-            // Mail one has written, or kept, isn't waiting to be read.
-            let counted = !matches!(view, View::Sent | View::AllMail | View::Drafts);
-            let unread = self.unread.get(&view).copied().filter(|_| counted);
-            let full = name(&view);
-            div()
-                .id(id)
-                .relative()
-                .flex()
-                .flex_none()
-                .items_center()
-                .rounded(px(if slim { 9. } else { 7. }))
-                .rounded_smoothing(1.)
-                .when(here, |this| this.bg(active))
-                .when(!here, |this| {
-                    this.bg(clear(hover))
-                        .hover_style(move |style| style.bg(hover))
-                        .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.go(view.clone(), cx)))
-                .child(
-                    svg()
-                        .data(icon)
+        let (separator, secondary) = (theme.separator, theme.secondary_label);
+        let several = self.held.len() > 1;
+        let mut items: Vec<AnyElement> = Vec::new();
+        if several {
+            items.push(self.place(Scope::Every, View::Inbox, 0, cx).into_any_element());
+        }
+        for (at, held) in self.held.iter().enumerate() {
+            let account = settings_of(&self.settings.accounts, &held.address);
+            let color = rgb(account.map_or(COLORS[0], |account| account.rgb()));
+            if slim {
+                if several {
+                    items.push(div().flex_none().my_1().size(px(8.)).rounded_full().bg(color).into_any_element());
+                }
+            } else {
+                items.push(
+                    div()
+                        .flex()
                         .flex_none()
-                        .size(px(if slim { 18. } else { 16. }))
-                        .text_color(if here { label } else { accent }),
-                )
-                .map(|this| {
-                    if slim {
-                        this.justify_center()
-                            .size(px(36.))
-                            .tooltip(move |_, cx| cx.new(|_| Tip(full.clone())).into())
-                            .when(unread.is_some(), |this| {
-                                this.child(div().absolute().top(px(5.)).right(px(5.)).size(px(7.)).rounded_full().bg(accent))
-                            })
-                    } else {
-                        this.gap_2()
-                            .h(px(28.))
-                            .pr_2()
-                            .pl(px(8. + 16. * depth as f32))
-                            .child(div().flex_1().min_w_0().truncate().child(text))
-                            .children(unread.map(|unread| {
-                                div()
-                                    .flex_none()
-                                    .text_size(px(12.))
-                                    .text_color(if here { label } else { secondary })
-                                    .child(unread.to_string())
-                            }))
-                    }
-                })
-        };
-        let heading = |text: SharedString| {
-            div()
-                .flex_none()
-                .px_2()
-                .pt_3()
-                .pb_1()
-                .truncate()
-                .text_size(px(11.))
-                .font_weight(waykit::FontWeight::SEMIBOLD)
-                .text_color(secondary)
-                .child(text)
-        };
-        let views: Vec<_> = VIEWS
-            .into_iter()
-            .enumerate()
-            .map(|(at, (view, name, icon))| item(("view", at), view, name.into(), icon, 0, cx))
-            .collect();
-        let labels: Vec<_> = self
-            .labels
-            .iter()
-            .enumerate()
-            .map(|(at, path)| {
-                let (depth, last) = nested(path, &self.labels);
-                item(("label", at), View::Label(path.clone()), last.to_owned().into(), icons::LABEL, depth, cx)
-            })
-            .collect();
-        let account = self.settings.account.clone().unwrap_or_default();
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .pt_3()
+                        .pb_1()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(secondary)
+                        .when(several, |this| this.child(div().flex_none().size(px(7.)).rounded_full().bg(color)))
+                        .child(div().min_w_0().truncate().child(account.map_or(held.address.as_str(), |account| account.shown()).to_owned()))
+                        .into_any_element(),
+                );
+            }
+            for (view, ..) in VIEWS {
+                items.push(self.place(Scope::One(at), view, 0, cx).into_any_element());
+            }
+            if !held.labels.is_empty() {
+                items.push(div().flex_none().my_1p5().mx_2().when(slim, |this| this.w(px(24.))).h(px(1.)).bg(separator).into_any_element());
+            }
+            for label in &held.labels {
+                let (depth, _) = nested(label, &held.labels);
+                items.push(self.place(Scope::One(at), View::Label(label.clone()), depth, cx).into_any_element());
+            }
+        }
         div()
             .relative()
             .group("sidebar-bar")
             .flex_none()
             .h_full()
-            .w(px(if slim { 52. } else { 210. }))
+            .w(px(self.sidebar_width()))
             .child(
                 div()
                     .id("sidebar")
@@ -151,15 +98,75 @@ impl Mail {
                     .px_2()
                     .pb_2()
                     .when(slim, |this| this.items_center().gap_1().pt_1())
-                    .when(!slim, |this| this.child(heading(account.into())))
-                    .children(views)
-                    .when(!slim && !labels.is_empty(), |this| this.child(heading("Labels".into())))
-                    .when(slim && !labels.is_empty(), |this| {
-                        this.child(div().flex_none().my_1().w(px(24.)).h(px(1.)).bg(theme.separator))
-                    })
-                    .children(labels),
+                    .children(items),
             )
             .child(hover_scrollbar("sidebar-bar", &self.sidebar_scroll, cx))
+    }
+
+    /// One place to go to: a view of an account, or every inbox.
+    fn place(&self, scope: Scope, view: View, depth: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let slim = self.settings.layout == Layout::SlimSidebar;
+        let (active, hover, accent, label, secondary) =
+            (theme.control_active, theme.control_hover, theme.accent_hover, theme.label, theme.secondary_label);
+        let here = self.scope == scope && self.view == view;
+        let icon = VIEWS.iter().find(|(known, ..)| *known == view).map_or(icons::LABEL, |(.., icon)| *icon);
+        let full = match scope {
+            Scope::Every => "All Inboxes".into(),
+            Scope::One(_) => name(&view),
+        };
+        let shown: SharedString = match (&view, scope) {
+            (View::Label(path), Scope::One(at)) => nested(path, &self.held[at].labels).1.to_owned().into(),
+            _ => full.clone(),
+        };
+        // What one wrote, threw away or put aside isn't waiting to be read.
+        let counted = !matches!(view, View::Sent | View::AllMail | View::Drafts | View::Trash | View::Archived);
+        let unread: u32 = match scope {
+            _ if !counted => 0,
+            Scope::Every => self.held.iter().filter_map(|held| held.unread.get(&view)).sum(),
+            Scope::One(at) => self.held[at].unread.get(&view).copied().unwrap_or(0),
+        };
+        let row = div()
+            .id(SharedString::from(format!("{scope:?} {view:?}")))
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .rounded(px(if slim { 9. } else { 7. }))
+            .rounded_smoothing(1.)
+            .when(here, |this| this.bg(active))
+            .when(!here, |this| {
+                this.bg(clear(hover))
+                    .hover_style(move |style| style.bg(hover))
+                    .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.go(scope, view.clone(), cx)))
+            .child(
+                svg()
+                    .data(icon)
+                    .flex_none()
+                    .size(px(if slim { 18. } else { 16. }))
+                    .text_color(if here { label } else { accent }),
+            );
+        if slim {
+            return tip(row, full, None).justify_center().size(px(36.)).when(unread > 0, |this| {
+                this.child(div().absolute().top(px(5.)).right(px(5.)).size(px(7.)).rounded_full().bg(accent))
+            });
+        }
+        row.gap_2()
+            .h(px(28.))
+            .pr_2()
+            .pl(px(8. + 16. * depth as f32))
+            .child(div().flex_1().min_w_0().truncate().child(shown))
+            .when(unread > 0, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(if here { label } else { secondary })
+                        .child(unread.to_string()),
+                )
+            })
     }
 }
 

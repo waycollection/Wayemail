@@ -1,16 +1,20 @@
 //! The list of threads: tall rows, or one line each under columns.
 
 use crate::{
-    format, icons,
+    format,
+    held::{Health, settings_of},
+    icons,
     settings::Layout,
-    sidebar::name,
-    window::{HOVER, Health, Mail, clear},
+    tip::tip,
+    window::{HOVER, Key, Mail, Panel, clear},
 };
 use std::ops::Range;
 use wayemail_store::{Column, ThreadRow};
 use waykit::{
-    ActiveTheme as _, Context, FontWeight, IntoElement, MotionDurationExt as _, MouseButton, MouseDownEvent,
-    SharedString, div, ease_in_out, prelude::*, px, rgb, scrollbar, svg, uniform_list,
+    ActiveTheme as _, AnyElement, ClickEvent, Context, FontWeight, IntoElement, MotionDurationExt as _, MouseButton, MouseDownEvent,
+    SharedString,
+    components::{Button, ButtonSize, ButtonStyle},
+    div, ease_in_out, prelude::*, px, rgb, scrollbar, svg, uniform_list,
 };
 
 /// Apple's yellow, for the dark appearance.
@@ -31,28 +35,45 @@ impl Mail {
         let theme = cx.theme();
         let secondary = theme.secondary_label;
         let columns = self.settings.layout == Layout::ReadingBelow;
-        let unread = self.unread.get(&self.view).copied().unwrap_or(0);
+        let unread: u32 =
+            self.shown_accounts().into_iter().filter_map(|at| self.held[at].unread.get(&self.view)).sum();
+        let selected = self.selected.len();
+        let count = match selected {
+            0 | 1 if unread > 0 => format!("{unread} unread"),
+            0 | 1 => String::new(),
+            selected => format!("{selected} selected"),
+        };
+        let more = tip(div().id("list-more-tip"), "Select all, mark all as read", Some("Ctrl A"))
+            .relative()
+            .flex_none()
+            .child(
+                Button::icon_only("list-more", icons::MORE, "More")
+                    .style(ButtonStyle::Plain)
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(Panel::List, cx))),
+            )
+            .when(self.panel == Some(Panel::List), |this| this.child(self.list_menu(cx)));
         let top = if columns {
-            self.columns(cx).into_any_element()
+            self.columns(more.into_any_element(), cx).into_any_element()
         } else {
             div()
                 .flex()
                 .flex_none()
-                .items_baseline()
+                .items_center()
                 .gap_2()
-                .px_4()
-                .pt_2()
-                .pb_1p5()
-                .child(div().min_w_0().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(name(&self.view)))
-                .when(unread > 0, |this| {
-                    this.child(div().flex_none().text_size(px(12.)).text_color(secondary).child(format!("{unread} unread")))
-                })
+                .h(px(36.))
+                .pl_4()
+                .pr_2()
+                .child(div().min_w_0().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(self.title()))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(secondary).child(count))
+                .child(more)
                 .into_any_element()
         };
+        let first = self.shown_accounts().into_iter().any(|at| matches!(self.held[at].health, Health::First { .. }));
         let empty = self.threads.is_empty().then(|| {
-            let text = match (&self.health, self.listed) {
+            let text = match (first, self.listed) {
                 (_, false) => "",
-                (Health::First { .. }, _) => "Your mail is on its way",
+                (true, _) => "Your mail is on its way",
                 _ => "Nothing here",
             };
             div().absolute().inset_0().flex().items_center().justify_center().text_color(secondary).child(text)
@@ -70,11 +91,17 @@ impl Mail {
                         "threads",
                         self.threads.len(),
                         cx.processor(move |this, range: Range<usize>, _, cx| {
+                            // To see that only the rows in view are drawn.
+                            #[cfg(debug_assertions)]
+                            if std::env::var_os("WAYEMAIL_COUNT").is_some() {
+                                eprintln!("rows {range:?} of {}", this.threads.len());
+                            }
                             let now = jiff::Zoned::now();
                             range
                                 .filter_map(|at| {
-                                    let row = this.row(*this.threads.get(at)?)?;
-                                    Some(this.thread_row(&row, columns, &now, cx).into_any_element())
+                                    let key = *this.threads.get(at)?;
+                                    let row = this.row(key)?;
+                                    Some(this.thread_row(key, &row, columns, &now, cx).into_any_element())
                                 })
                                 .collect::<Vec<_>>()
                         }),
@@ -99,7 +126,7 @@ impl Mail {
         )
     }
 
-    fn columns(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn columns(&self, more: AnyElement, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let label = theme.label;
         let title = |id: &'static str, text: &'static str, by: Column, cx: &mut Context<Self>| {
@@ -122,27 +149,42 @@ impl Mail {
             .items_center()
             .gap_2()
             .h(px(ROW))
-            .px_4()
+            .pl_4()
+            .pr_1()
             .text_size(px(12.))
             .text_color(theme.secondary_label)
             .border_b_1()
             .border_color(theme.separator)
+            // Over the accounts' colors and the stars.
+            .when(self.scope == crate::window::Scope::Every && self.held.len() > 1, |this| this.child(div().flex_none().w(px(7.))))
             .child(div().flex_none().w(px(14.)))
             .child(title("by-from", "From", Column::From, cx).flex_none().w(px(FROM)))
             .child(title("by-subject", "Subject", Column::Subject, cx).flex_1().min_w_0())
             .child(title("by-date", "Date", Column::Date, cx).flex_none().w(px(DATE)).text_right())
+            .child(more)
     }
 
     fn thread_row(
         &self,
+        key: Key,
         row: &ThreadRow,
         columns: bool,
         now: &jiff::Zoned,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let thrid = row.thrid;
-        let selected = self.selected == Some(thrid);
+        let selected = self.selected.contains(&key);
+        let id = SharedString::from(format!("{}-{}", key.0, key.1));
+        // Whose it is, where several accounts' mail is together.
+        let whose = (self.scope == crate::window::Scope::Every && self.held.len() > 1).then(|| {
+            let account = settings_of(&self.settings.accounts, &self.held[key.0].address);
+            div()
+                .flex_none()
+                .size(px(7.))
+                .rounded_full()
+                .bg(rgb(account.map_or(0, |account| account.rgb())))
+                .when(selected, |this| this.border_1().border_color(rgb(0xff_ff_ff)))
+        });
         let (accent, hover) = (theme.accent, theme.control_hover);
         let secondary = if selected { theme.on_accent } else { theme.secondary_label };
         let weight = if row.unread > 0 { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
@@ -156,19 +198,18 @@ impl Mail {
         let star = |size: f32, always: bool| {
             let color = if row.starred { rgb(YELLOW) } else { theme.tertiary_label };
             (row.starred || always).then(|| {
-                div()
-                    .id(("star", thrid))
+                tip(div().id(SharedString::from(format!("star-{id}"))), if row.starred { "Remove star" } else { "Star" }, None)
                     .flex_none()
                     .cursor_pointer()
                     .child(svg().data(icons::STAR).size(px(size)).text_color(if selected && !row.starred { secondary } else { color }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.toggle_star(thrid, cx);
+                        this.toggle_star(key, cx);
                     }))
             })
         };
         let line = div()
-            .id(("thread", thrid))
+            .id(SharedString::from(format!("thread-{id}")))
             .w_full()
             .overflow_hidden()
             .rounded(px(if columns { 6. } else { 9. }))
@@ -179,15 +220,21 @@ impl Mail {
                     .hover_style(move |style| style.bg(hover))
                     .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
-                this.open(thrid, cx);
+                let keys = event.modifiers();
+                this.clicked(key, keys.control, keys.shift, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.open_menu(event.position, thrid, cx);
+                    // Of what's selected, if this is among it.
+                    if !this.selected.contains(&key) {
+                        this.open(key, cx);
+                    }
+                    this.panel = Some(Panel::Menu(event.position));
+                    cx.notify();
                 }),
             );
         if columns {
@@ -197,6 +244,7 @@ impl Mail {
                 .items_center()
                 .gap_2()
                 .px_2p5()
+                .children(whose)
                 .children(star(14., true))
                 .child(div().flex_none().w(px(FROM)).truncate().font_weight(weight).child(from))
                 .child(div().flex_1().min_w_0().truncate().font_weight(weight).child(subject))
@@ -216,6 +264,7 @@ impl Mail {
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .children(whose)
                         .child(div().flex_1().min_w_0().truncate().font_weight(weight).child(from))
                         .children(star(13., false))
                         .children(clip)
