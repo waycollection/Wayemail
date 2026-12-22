@@ -9,7 +9,7 @@ use std::{path::PathBuf, time::Duration};
 use wayemail_send::{Attached, Composed, Person, read_people, to_html};
 use wayemail_sync::{Command, now};
 use waykit::{
-    ActiveTheme as _, App, Context, Div, Entity, ExternalPaths, FocusHandle, IntoElement, KeyDownEvent,
+    ActiveTheme as _, App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable as _, IntoElement, KeyDownEvent,
     MotionDurationExt as _, PathPromptOptions, Render, ScrollHandle, SharedString, Task, WeakEntity, Window,
     components::{
         Alert, AlertButton, AlertRole, Button, ButtonSize, ButtonStyle, Menu, MenuAlign, MenuItem, MenuPlacement, ShowToast as _,
@@ -784,6 +784,19 @@ impl Render for Composer {
                             .flex()
                             .flex_col()
                             .gap_3()
+                            // The room under what's written is to write in as well.
+                            .min_h_full()
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let focus = this.body.read(cx).focus_handle(cx);
+                                if !focus.contains_focused(window, cx) {
+                                    this.body.update(cx, |field, cx| {
+                                        let end = field.text(cx).len();
+                                        field.focus(window, cx);
+                                        field.select_range(end, end, cx);
+                                    });
+                                }
+                            }))
                             .child(div().text_size(px(14.)).child(self.body.clone()))
                             .children(self.attachments(cx))
                             .children(quote),
@@ -1005,9 +1018,27 @@ impl Mail {
             return;
         };
         let header = opened.header.clone();
-        let Some(body) = opened.body.clone() else {
-            return cx.show_toast(Toast::new("The message isn't here yet").kind(ToastKind::Info));
+        match opened.body.clone() {
+            Some(body) => self.answer_with(account, &header, &body.readable, how, cx),
+            None => cx.show_toast(Toast::new("The message isn't here yet").kind(ToastKind::Info)),
+        }
+    }
+
+    /// Answers a message that isn't open, as from its notification.
+    pub fn answer_message(&mut self, account: usize, thrid: u64, msgid: u64, cx: &mut Context<Self>) {
+        let Some(held) = self.held.get(account) else {
+            return;
         };
+        let messages = held.store.messages(wayemail_store::Folder::AllMail, thrid).unwrap_or_default();
+        let Some(header) = messages.into_iter().find(|message| message.msgid == msgid) else {
+            return;
+        };
+        // Its text may still be on its way: it's answered without quoting it then.
+        let readable = held.store.body(msgid).ok().flatten().map(|raw| wayemail_sync::readable(&raw)).unwrap_or_default();
+        self.answer_with(account, &header, &readable, Answer::Sender, cx);
+    }
+
+    fn answer_with(&mut self, account: usize, header: &wayemail_store::Header, readable: &wayemail_sync::Readable, how: Answer, cx: &mut Context<Self>) {
         let me = self.held[account].address.clone();
         let mine = |address: &str| self.settings.accounts.iter().any(|known| known.address.eq_ignore_ascii_case(address));
         let sender = Person { name: header.from_name.clone(), address: header.from_address.clone() };
@@ -1032,8 +1063,8 @@ impl Mail {
         }
         let date = format::full_date(header.date, &jiff::Zoned::now());
         let shown = written(std::slice::from_ref(&sender));
-        let text = &body.readable.text;
-        let html = match &body.readable.html {
+        let text = &readable.text;
+        let html = match &readable.html {
             Some(html) => wayemail_html::quotable(html),
             None => format!("<div style=\"white-space:pre-wrap\">{}</div>", wayemail_send::escape(text)),
         };

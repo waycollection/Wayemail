@@ -42,8 +42,9 @@ choice! {
 choice! {
     /// Which new mail is told of.
     Notify {
+        All = "all", "All";
         #[default]
-        All = "all", "All mail";
+        People = "people", "People";
         Important = "important", "Important";
         Nothing = "nothing", "None";
     }

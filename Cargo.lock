@@ -6384,6 +6384,7 @@ dependencies = [
  "futures",
  "image",
  "jiff",
+ "mail-parser",
  "palette",
  "serde",
  "tempfile",
@@ -6393,9 +6394,11 @@ dependencies = [
  "wayemail-auth",
  "wayemail-html",
  "wayemail-imap",
+ "wayemail-send",
  "wayemail-store",
  "wayemail-sync",
  "waykit",
+ "zbus 5.19.0",
 ]
 
 [[package]]

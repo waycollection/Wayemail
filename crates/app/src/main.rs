@@ -1,6 +1,7 @@
 //! Wayemail: Gmail, natively.
 
 mod attached;
+mod bus;
 mod composer;
 #[cfg(debug_assertions)]
 mod demo;
@@ -22,7 +23,7 @@ mod tip;
 mod toolbar;
 mod window;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::mpsc, time::Duration};
 use waykit::{App, QuitMode, Theme, application, prelude::*};
 
 fn main() {
@@ -40,12 +41,93 @@ fn main() {
     let demo: Option<Vec<(String, PathBuf)>> = (argument.as_deref() == Some("--demo")).then(demo::stores);
     #[cfg(not(debug_assertions))]
     let demo: Option<Vec<(String, PathBuf)>> = None;
-    application().with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
+    // Started with the session, it only shows a window once asked.
+    let hidden = argument.as_deref() == Some("--background");
+    let address = argument.filter(|argument| argument.starts_with("mailto:")).unwrap_or_default();
+
+    let (asks, asked) = mpsc::channel();
+    let bus = if demo.is_some() {
+        None
+    } else {
+        match bus::start(asks.clone()) {
+            Ok(bus) => bus,
+            Err(bus::Taken) => {
+                // The one that's running does it.
+                if !hidden && let Err(error) = bus::forward(&address) {
+                    eprintln!("wayemail: the running Wayemail couldn't be reached: {error}");
+                }
+                return;
+            }
+        }
+    };
+    if !address.is_empty() {
+        asks.send(bus::Asked::Write { address: address.clone(), token: bus::token() }).ok();
+    }
+    std::thread::spawn(pictures::tidy);
+
+    application().with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
         // The same theme and fonts as Wayplorer.
         Theme::black().apply(cx);
         cx.text_system().set_default_family(Some(fonts::TEXT.into()));
         let mail = cx.new(|cx| window::Mail::new(demo, cx));
-        window::open(&mail, cx);
+        mail.update(cx, |mail, _| mail.bus = bus);
+        cx.on_window_closed({
+            let mail = mail.clone();
+            move |cx, _| {
+                // Closed for good, unless it goes on getting mail.
+                if !cx.windows().is_empty() || mail.read(cx).goes_on() {
+                    return;
+                }
+                let mail = mail.clone();
+                cx.spawn(async move |cx| {
+                    // What was just sent, archived or deleted is still to go.
+                    for _ in 0..90 {
+                        if !cx.update(|cx| mail.read(cx).is_sending()) {
+                            break;
+                        }
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                    }
+                    cx.update(|cx| {
+                        if cx.windows().is_empty() {
+                            cx.quit();
+                        }
+                    });
+                })
+                .detach();
+            }
+        })
+        .detach();
+        cx.spawn({
+            let mail = mail.clone();
+            async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(60)).await;
+                    let waiting: Vec<bus::Asked> = asked.try_iter().collect();
+                    for one in waiting {
+                        cx.update(|cx| {
+                            if mail.update(cx, |mail, cx| mail.asked(&one, cx)) {
+                                let (bus::Asked::Show { token } | bus::Asked::Write { token, .. } | bus::Asked::About { token, .. }) = &one;
+                                window::come_forward(&mail, token, cx);
+                            }
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+        // For a picture of the composer: it alone, as an answer to the first conversation.
+        #[cfg(debug_assertions)]
+        if std::env::var("WAYEMAIL_SHOW").is_ok_and(|show| show.contains("composer")) {
+            return cx
+                .spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_millis(500)).await;
+                    cx.update(|cx| mail.update(cx, |mail, cx| mail.answer_last(composer::Answer::All, cx)));
+                })
+                .detach();
+        }
+        if !hidden && address.is_empty() {
+            window::open(&mail, cx);
+        }
     });
 }
 

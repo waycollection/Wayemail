@@ -975,7 +975,7 @@ impl Layout<'_> {
         }
         enum Part<'a> {
             Text(Range<usize>, &'a Rc<Look>, f32, f32),
-            Box(usize, usize, Laid, [f32; 4], f32, Vertical, f32),
+            Box(usize, usize, f32, Vertical, f32),
         }
         let mut placed: Vec<Part<'_>> = Vec::new();
         let mut wide = 0.;
@@ -1022,7 +1022,7 @@ impl Layout<'_> {
                         Vertical::Middle => (up, down) = (up.max(tall / 2. + half), down.max(tall / 2. - half)),
                         Vertical::Top | Vertical::Bottom => tallest = tallest.max(tall),
                     }
-                    placed.push(Part::Box(from, self.items.len(), result, margins, tall, boxed.style.vertical, base));
+                    placed.push(Part::Box(from, self.items.len(), tall, boxed.style.vertical, base));
                     wide += own + margins[1] + margins[3];
                 }
             }
@@ -1051,7 +1051,7 @@ impl Layout<'_> {
                     let shape = Shape::Text { text: shown.into(), font: look.font.clone(), baseline: ascent };
                     self.emit(x + from + left, y + up - raised - ascent, long, ascent + descent, shape, look.link, look.opacity);
                 }
-                Part::Box(start, end, _, _, tall, vertical, base) => {
+                Part::Box(start, end, tall, vertical, base) => {
                     let half = self.measure.heights(&style.font).0 * 0.3;
                     let top = match vertical {
                         Vertical::Baseline => up - base,

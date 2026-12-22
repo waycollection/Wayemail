@@ -23,6 +23,8 @@ jiff = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 ureq = "3"
 url = "2"
+# The session bus: one instance, and notifications.
+zbus = "5"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 

@@ -1,13 +1,14 @@
 //! The window: what it knows, what it does, and how its parts are arranged.
 
 use crate::{
+    bus::{About, Asked, Bus, Choice},
     composer::Answer,
     fonts,
     held::{Health, Held},
     html_view::{Body, Fonts, Laid},
     pictures::Pictures,
     places,
-    settings::{self, Layout, Settings},
+    settings::{self, Layout, Notify, Settings},
     thread::{self, Verb},
 };
 use std::{
@@ -136,6 +137,7 @@ pub struct Mail {
     pub settings: Settings,
     pub stage: Stage,
     pub client: Option<ClientFile>,
+    pub bus: Option<Bus>,
     pub held: Vec<Held>,
     /// The mail kept here couldn't be read, the last time it was tried.
     pub unreadable: Option<SharedString>,
@@ -177,9 +179,6 @@ pub struct Mail {
     pub resizing: Option<(Resize, f32, f32)>,
     /// What can still be undone, the last last.
     undo: Vec<Undo>,
-    /// For pictures: a composer opens by itself.
-    #[cfg(debug_assertions)]
-    composing: bool,
     pub focus: FocusHandle,
     pub list_scroll: UniformListScrollHandle,
     pub sidebar_scroll: ScrollHandle,
@@ -230,6 +229,7 @@ impl Mail {
             settings: Settings::read(&places::settings()),
             stage: Stage::SignedOut { why: None },
             client: None,
+            bus: None,
             held: Vec::new(),
             unreadable: None,
             scope: Scope::One(0),
@@ -260,8 +260,6 @@ impl Mail {
             search: None,
             resizing: None,
             undo: Vec::new(),
-            #[cfg(debug_assertions)]
-            composing: false,
             focus: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
@@ -281,14 +279,6 @@ impl Mail {
             this.scope_at_first();
             #[cfg(debug_assertions)]
             this.show_for_picture();
-            #[cfg(debug_assertions)]
-            if this.composing {
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_millis(900)).await;
-                    this.update(cx, |this, cx| this.answer_last(Answer::All, cx)).ok();
-                })
-                .detach();
-            }
             this.read(cx);
         } else {
             this.begin(cx);
@@ -322,7 +312,6 @@ impl Mail {
                     self.search = Some(Search { typed: "from:omar".into(), gmail: HashMap::new(), asked: false });
                 }
                 "menu" => self.panel = Some(Panel::Menu(point(px(320.), px(200.)))),
-                "compose" => self.composing = true,
                 "progress" => self.held[0].health = Health::First { done: 4653, total: 10855 },
                 "offline" => self.held[0].health = Health::Offline,
                 "again" => self.held[0].health = Health::SignInAgain,
@@ -552,6 +541,8 @@ impl Mail {
                                 }),
                         );
                     }
+                    Event::NewMail(new) => self.tell_of(at, new, cx),
+                    Event::Woken(threads) => self.tell_of_woken(at, &threads),
                     Event::ActionRefused { why, .. } => {
                         cx.show_toast(Toast::new(format!("Gmail didn't do that: {why}")).kind(ToastKind::Warning));
                     }
@@ -561,10 +552,119 @@ impl Mail {
             heard |= self.held[at].health != before;
         }
         if changed {
+            if let Some(bus) = &self.bus {
+                // Read on a phone meanwhile, or gone: nothing to tell of any more.
+                bus.forget(|about| {
+                    let held = self.held.iter().find(|held| held.address == about.account);
+                    let messages = held.and_then(|held| held.store.messages(Folder::AllMail, about.thrid).ok()).unwrap_or_default();
+                    messages.iter().find(|message| message.msgid == about.msgid).is_none_or(|message| message.seen)
+                });
+            }
             self.read(cx);
         }
         if heard {
             cx.notify();
+        }
+    }
+
+    /// Whether it stays without a window: to get mail, or to send what's still waiting.
+    pub fn goes_on(&self) -> bool {
+        let signed_in = matches!(self.stage, Stage::Mail) && self.held.iter().any(|held| held.worker.is_some());
+        signed_in && self.settings.background
+    }
+
+    /// Whether something done here is about to be sent: closing the window doesn't take it back.
+    pub fn is_sending(&self) -> bool {
+        self.held.iter().filter(|held| held.worker.is_some() && !matches!(held.health, Health::Offline | Health::SignInAgain)).any(|held| {
+            let soon = |due: Option<i64>| due.is_some_and(|due| due <= now() + 60);
+            soon(held.store.next_outgoing(0).ok().flatten()) || soon(held.store.next_due(-1).ok().flatten())
+        })
+    }
+
+    /// Tells of mail that arrived, unless the user is looking at the window, or wants no more of it.
+    fn tell_of(&mut self, at: usize, mut new: Vec<Header>, cx: &mut Context<Self>) {
+        let several = self.held.len() > 1;
+        let Some(held) = self.held.get_mut(at) else {
+            return;
+        };
+        let account = crate::held::settings_of(&self.settings.accounts, &held.address).cloned().unwrap_or_default();
+        // How much each matters, if that's asked for.
+        wayemail_sync::sort(&mut held.store, &held.address).ok();
+        new.retain(|header| {
+            let row = held.store.rows(Folder::AllMail, &[header.thrid]).ok().and_then(|mut rows| rows.pop());
+            match account.notify {
+                Notify::All => true,
+                Notify::People => !header.bulk || row.is_some_and(|row| row.priority >= wayemail_sync::IMPORTANT),
+                Notify::Important => row.is_some_and(|row| row.priority >= wayemail_sync::IMPORTANT),
+                Notify::Nothing => false,
+            }
+        });
+        let Some(bus) = &self.bus else {
+            return;
+        };
+        if new.is_empty() || cx.active_window().is_some() {
+            return;
+        }
+        let whose = if several { format!(" · {}", account.shown()) } else { String::new() };
+        if new.len() > 3 {
+            let names: Vec<&str> = new.iter().take(4).map(|header| sender(header)).collect();
+            return bus.tell(&format!("{} new messages{whose}", new.len()), &names.join(", "), None);
+        }
+        for header in &new {
+            let about = About { account: held.address.clone(), thrid: header.thrid, msgid: header.msgid };
+            let subject = if header.subject.trim().is_empty() { "No subject" } else { &header.subject };
+            bus.tell(&format!("{}{whose}", sender(header)), subject, Some(about));
+        }
+    }
+
+    fn tell_of_woken(&self, at: usize, threads: &[u64]) {
+        let (Some(bus), Some(held)) = (&self.bus, self.held.get(at)) else {
+            return;
+        };
+        for row in held.store.rows(Folder::AllMail, threads).unwrap_or_default() {
+            let msgid = held.store.messages(Folder::AllMail, row.thrid).ok().and_then(|messages| Some(messages.last()?.msgid));
+            let about = msgid.map(|msgid| About { account: held.address.clone(), thrid: row.thrid, msgid });
+            bus.tell(&format!("Snoozed until now: {}", row.senders), &row.subject, about);
+        }
+    }
+
+    /// Does what was asked from outside the window. Says whether the window is to come forward.
+    pub fn asked(&mut self, asked: &Asked, cx: &mut Context<Self>) -> bool {
+        match asked {
+            Asked::Show { .. } => true,
+            Asked::Write { address, .. } => {
+                if let Some((to, subject, text)) = crate::composer::mailto(address) {
+                    self.write_with(to, subject, text, cx);
+                }
+                false
+            }
+            Asked::About { about: None, .. } => true,
+            Asked::About { about: Some(about), choice, .. } => {
+                let Some(at) = self.held.iter().position(|held| held.address == about.account) else {
+                    return true;
+                };
+                let key = (at, about.thrid);
+                match choice {
+                    Choice::Archive | Choice::Read => {
+                        // Of the inbox, whatever is looked at now.
+                        let (scope, view) = (self.scope, std::mem::replace(&mut self.view, View::Inbox));
+                        let search = self.search.take();
+                        self.act_on(vec![key], if *choice == Choice::Archive { Verb::Archive } else { Verb::Read }, cx);
+                        (self.scope, self.view, self.search) = (scope, view, search);
+                        self.read(cx);
+                        false
+                    }
+                    Choice::Open => {
+                        self.go(Scope::One(at), View::Inbox, cx);
+                        self.open(key, cx);
+                        true
+                    }
+                    Choice::Reply => {
+                        self.answer_message(at, about.thrid, about.msgid, cx);
+                        false
+                    }
+                }
+            }
         }
     }
 
@@ -1225,7 +1325,7 @@ impl Mail {
         }
     }
 
-    fn answer_last(&mut self, how: Answer, cx: &mut Context<Self>) {
+    pub fn answer_last(&mut self, how: Answer, cx: &mut Context<Self>) {
         if let Some(last) = self.opened.len().checked_sub(1) {
             self.answer(last, how, cx);
         }
@@ -1422,6 +1522,11 @@ impl Mail {
     }
 }
 
+/// Who a message is from, by name if there's one.
+fn sender(header: &Header) -> &str {
+    if header.from_name.trim().is_empty() { &header.from_address } else { &header.from_name }
+}
+
 /// Does something to those of the threads that are in one account.
 fn act_in(store: &mut Store, account: usize, keys: &[Key], folder: Folder, verb: &Verb, due: i64) -> wayemail_store::Result<Vec<i64>> {
     let mut actions = Vec::new();
@@ -1536,6 +1641,25 @@ impl Render for Mail {
         .children(self.leaving_alert(cx))
         .child(toasts().placement(ToastPlacement::Bottom))
     }
+}
+
+/// The window, if it's open.
+fn shown(cx: &App) -> Option<waykit::WindowHandle<Mail>> {
+    cx.windows().into_iter().find_map(|window| window.downcast::<Mail>())
+}
+
+/// Brings the window forward, or opens it.
+pub fn come_forward(mail: &Entity<Mail>, token: &str, cx: &mut App) {
+    let Some(shown) = shown(cx) else {
+        return open(mail, cx);
+    };
+    shown
+        .update(cx, |_, window, _| {
+            if token.is_empty() || !window.activate_with_token(token) {
+                window.activate();
+            }
+        })
+        .ok();
 }
 
 pub fn open(mail: &Entity<Mail>, cx: &mut App) {

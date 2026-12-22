@@ -133,6 +133,11 @@ impl Mail {
             .child(switch("background", "Keep getting mail with the window closed", self.settings.background, |mail, on| {
                 mail.settings.background = on;
             }))
+            .child(
+                div().flex().pt_1().child(
+                    Button::new("quit", "Quit Wayemail").on_click(|_, _, cx| cx.quit()),
+                ),
+            )
             .into_any_element()
     }
 
@@ -184,7 +189,7 @@ impl Mail {
         let notify = {
             let this = this.clone();
             SegmentedControl::new("notify", names, picked)
-                .segment_width((INNER - 28.) / 3.)
+                .segment_width((INNER - 28.) / 4.)
                 .label("Notifications")
                 .on_pick(move |choice, _, cx| Self::set(&this, cx, |mail| mail.settings.accounts[at].notify = Notify::ALL[choice]))
         };
