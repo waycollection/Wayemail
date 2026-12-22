@@ -25,7 +25,7 @@ Or build it beside [waykit](https://github.com/111citex/waykit):
 
 ```sh
 git clone https://github.com/111citex/waykit
-git clone https://github.com/111citex/Wayemail
+git clone https://github.com/waycollection/Wayemail
 cd Wayemail && cargo build --release
 ```
 

@@ -9,7 +9,7 @@ pkgver=r0.0000000
 pkgrel=1
 pkgdesc='A fast Gmail client for Wayland, built with waykit'
 arch=('x86_64' 'aarch64')
-url='https://github.com/111citex/Wayemail'
+url='https://github.com/waycollection/Wayemail'
 license=('MPL-2.0' 'Apache-2.0')
 depends=(
   # What it's drawn with, and the window.
@@ -35,7 +35,7 @@ provides=("${_pkgname}")
 conflicts=("${_pkgname}")
 options=('!lto')
 source=(
-  "Wayemail::git+https://github.com/111citex/Wayemail.git"
+  "Wayemail::git+https://github.com/waycollection/Wayemail.git"
   "waykit::git+https://github.com/111citex/waykit.git"
 )
 sha256sums=('SKIP' 'SKIP')
