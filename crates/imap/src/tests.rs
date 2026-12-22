@@ -236,12 +236,12 @@ fn actions_are_sent() {
         ("UID MOVE 42 \"[Gmail]/Corbeille\"", ok),
         ("UID STORE 42 +FLAGS.SILENT (\\Seen)", "{tag} NO [CANNOT] Not allowed\r\n"),
     ]);
-    client.apply(Folder::AllMail, 42, &Action::Archive).unwrap();
-    client.apply(Folder::AllMail, 42, &Action::Star(true)).unwrap();
-    client.apply(Folder::AllMail, 42, &Action::Read(false)).unwrap();
-    client.apply(Folder::AllMail, 42, &Action::Delete).unwrap();
+    client.apply(Folder::AllMail, &[42], &Action::Archive).unwrap();
+    client.apply(Folder::AllMail, &[42], &Action::Star(true)).unwrap();
+    client.apply(Folder::AllMail, &[42], &Action::Read(false)).unwrap();
+    client.apply(Folder::AllMail, &[42], &Action::Delete).unwrap();
     assert_eq!(
-        client.apply(Folder::AllMail, 42, &Action::Read(true)),
+        client.apply(Folder::AllMail, &[42], &Action::Read(true)),
         Err(ImapError::Refused("[CANNOT] Not allowed".into()))
     );
 }
@@ -319,7 +319,7 @@ fn busy_and_refused_are_told_apart() {
         ("UID STORE 1 +FLAGS.SILENT (\\Seen)", "{tag} NO System Error (Failure)\r\n"),
         ("UID STORE 1 +FLAGS.SILENT (\\Seen)", "{tag} NO [NONEXISTENT] No such message\r\n"),
     ]);
-    let mut apply = || client.apply(Folder::AllMail, 1, &Action::Read(true)).unwrap_err();
+    let mut apply = || client.apply(Folder::AllMail, &[1], &Action::Read(true)).unwrap_err();
     for _ in 0..3 {
         assert!(matches!(apply(), ImapError::Busy(_)));
     }
@@ -338,10 +338,10 @@ fn mail_moves_between_folders() {
         ("UID MOVE 8 \"INBOX\"", ok),
         ("UID SEARCH ALL", "* SEARCH\r\n{tag} OK Success\r\n"),
     ]);
-    client.apply(Folder::AllMail, 42, &Action::Inbox).unwrap();
-    client.apply(Folder::AllMail, 42, &Action::Label("Clients/مر".into(), true)).unwrap();
-    client.apply(Folder::AllMail, 42, &Action::Spam).unwrap();
-    client.apply(Folder::Trash, 8, &Action::Inbox).unwrap();
+    client.apply(Folder::AllMail, &[42], &Action::Inbox).unwrap();
+    client.apply(Folder::AllMail, &[42], &Action::Label("Clients/مر".into(), true)).unwrap();
+    client.apply(Folder::AllMail, &[42], &Action::Spam).unwrap();
+    client.apply(Folder::Trash, &[8], &Action::Inbox).unwrap();
     // Still there: not opened again.
     assert_eq!(client.all_uids(Folder::Trash).unwrap(), Vec::<u32>::new());
 }
@@ -367,4 +367,10 @@ fn idling_ends_when_something_happens() {
 fn idling_ends_when_told_to() {
     let mut client = opened(&[("IDLE", "+ idling\r\n"), ("DONE", "w3 OK IDLE terminated (Success)\r\n")]);
     assert!(!client.idle(std::time::Duration::from_secs(60), &|| true).unwrap());
+}
+
+#[test]
+fn many_are_done_at_once() {
+    let mut client = opened(&[("UID STORE 1:3,7,9:10 +FLAGS.SILENT (\\Seen)", "{tag} OK Success\r\n")]);
+    client.apply(Folder::AllMail, &[9, 3, 1, 2, 10, 7], &Action::Read(true)).unwrap();
 }

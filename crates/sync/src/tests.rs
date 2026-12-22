@@ -89,6 +89,8 @@ struct Gmail {
     /// Calls left before the connection drops.
     calls_left: Option<u32>,
     refuses: Option<ImapError>,
+    /// How often something was done, to however many.
+    commands: u32,
     /// Messages Google can't give, by number.
     broken: Vec<u32>,
     /// Every header given, and body asked for.
@@ -212,11 +214,16 @@ impl Mailbox for Gmail {
         Ok(self.of(folder).keys().copied().collect())
     }
 
-    fn apply(&mut self, folder: Folder, uid: u32, action: &Action) -> wayemail_imap::Result<()> {
+    fn apply(&mut self, folder: Folder, uids: &[u32], action: &Action) -> wayemail_imap::Result<()> {
         self.call()?;
         if let Some(error) = &self.refuses {
             return Err(error.clone());
         }
+        if uids.iter().any(|uid| self.broken.contains(uid)) {
+            return Err(ImapError::Refused("no".into()));
+        }
+        self.commands += 1;
+        for &uid in uids {
         self.applied.push((uid, action.clone()));
         match action.clone() {
             Action::Archive => self.change(uid, |header| header.labels.clear()),
@@ -227,6 +234,7 @@ impl Mailbox for Gmail {
             Action::Inbox => self.shift(uid, folder, Folder::AllMail),
             Action::Delete => self.shift(uid, folder, Folder::Trash),
             Action::Spam => self.shift(uid, folder, Folder::Spam),
+        }
         }
         Ok(())
     }
@@ -485,6 +493,23 @@ fn new_mail_is_told_of_but_not_the_first_sync() {
     assert_eq!(new.into_inner(), [4]);
 }
 
+#[test]
+fn many_go_as_one_and_one_refused_doesnt_take_the_others_with_it() {
+    let (mut gmail, (_folder, mut store)) = (Gmail::with(450), store());
+    sync(&mut gmail, &mut store).unwrap();
+    let read: Vec<_> = (1..=450).map(|msgid| (msgid, Action::Read(true))).collect();
+    store.act(&read, 0).unwrap();
+    sync(&mut gmail, &mut store).unwrap();
+    assert_eq!((gmail.commands, gmail.applied.len()), (3, 450));
+    assert_eq!(store.unread(&View::Inbox).unwrap(), 0);
+    gmail.broken = vec![7];
+    store.act(&(1..=20).map(|msgid| (msgid, Action::Archive)).collect::<Vec<_>>(), 0).unwrap();
+    attend(&mut gmail, &mut store, &[], &|_| ()).unwrap();
+    assert!(store.queued(0).unwrap().is_empty());
+    let left = all(&store, &View::Inbox);
+    assert!(left.contains(&7) && !left.contains(&6) && !left.contains(&8));
+}
+
 /// Nothing is sent before it's due, and then without anyone asking.
 #[test]
 fn what_can_be_undone_waits() {
@@ -609,8 +634,8 @@ impl Mailbox for Shared {
     fn all_uids(&mut self, folder: Folder) -> wayemail_imap::Result<Vec<u32>> {
         self.0.borrow_mut().all_uids(folder)
     }
-    fn apply(&mut self, folder: Folder, uid: u32, action: &Action) -> wayemail_imap::Result<()> {
-        self.0.borrow_mut().apply(folder, uid, action)
+    fn apply(&mut self, folder: Folder, uids: &[u32], action: &Action) -> wayemail_imap::Result<()> {
+        self.0.borrow_mut().apply(folder, uids, action)
     }
 }
 

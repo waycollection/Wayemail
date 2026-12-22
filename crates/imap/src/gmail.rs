@@ -214,6 +214,17 @@ impl<S: Read + Write> Client<S> {
     }
 }
 
+/// Numbers as IMAP writes many: `1:3,7`.
+fn set(uids: &[u32]) -> String {
+    let mut uids = uids.to_vec();
+    uids.sort_unstable();
+    let runs = uids.chunk_by(|one, next| next - one <= 1).map(|run| match run {
+        [first, .., last] if first != last => format!("{first}:{last}"),
+        run => run[0].to_string(),
+    });
+    runs.collect::<Vec<_>>().join(",")
+}
+
 fn name(folder: &[u8]) -> Result<String> {
     quote(&String::from_utf8_lossy(folder))
 }
@@ -301,7 +312,8 @@ impl<S: Read + Write> Mailbox for Client<S> {
         Ok(uids)
     }
 
-    fn apply(&mut self, folder: Folder, uid: u32, action: &Action) -> Result<()> {
+    fn apply(&mut self, folder: Folder, uids: &[u32], action: &Action) -> Result<()> {
+        let uid = set(uids);
         let names = self.names()?;
         self.go(folder)?;
         let sign = |on: bool| if on { '+' } else { '-' };

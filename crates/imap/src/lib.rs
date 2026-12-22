@@ -67,7 +67,8 @@ pub trait Mailbox {
     fn body(&mut self, folder: Folder, uid: u32) -> Result<Option<Vec<u8>>>;
     fn changed_since(&mut self, folder: Folder, modseq: u64) -> Result<Vec<Changed>>;
     fn all_uids(&mut self, folder: Folder) -> Result<Vec<u32>>;
-    fn apply(&mut self, folder: Folder, uid: u32, action: &Action) -> Result<()>;
+    /// Does the same to any number of messages.
+    fn apply(&mut self, folder: Folder, uids: &[u32], action: &Action) -> Result<()>;
 }
 
 #[cfg(test)]

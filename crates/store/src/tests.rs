@@ -193,7 +193,7 @@ fn what_is_done_stays_until_google_says_otherwise() {
     store.act(&[(1, Action::Star(true))], 0).unwrap();
     store.act(&[(1, Action::Read(true))], 0).unwrap();
     for queued in store.queued(0).unwrap() {
-        store.done(queued.id).unwrap();
+        store.done(&[queued.id]).unwrap();
     }
     assert!(store.queued(0).unwrap().is_empty());
     let shown = &store.messages(Folder::AllMail, 1).unwrap()[0];
@@ -210,7 +210,7 @@ fn undo_goes_back_to_what_google_said() {
     for action in [Action::Star(true), Action::Archive, Action::Delete, Action::Read(true)] {
         store.act(&[(1, action.clone())], 0).unwrap();
         let id = store.queued(0).unwrap()[0].id;
-        store.undo(id).unwrap();
+        store.undo(&[id]).unwrap();
         assert_eq!(store.messages(Folder::AllMail, 1).unwrap(), std::slice::from_ref(&before), "{action:?}");
         assert_eq!(ids(&store, &View::Inbox), [1]);
     }
@@ -353,8 +353,8 @@ fn undoing_before_its_due_is_as_if_it_never_was() {
     // Something done later to the same message waits for it.
     store.act(&[(1, Action::Read(true))], 0).unwrap();
     assert!(store.queued(99).unwrap().is_empty());
-    assert!(undo.iter().all(|id| store.undo(*id).unwrap()));
-    assert!(!store.undo(undo[0]).unwrap());
+    assert_eq!(store.undo(&undo).unwrap(), 2);
+    assert_eq!(store.undo(&undo).unwrap(), 0);
     assert_eq!(ids(&store, &View::Inbox), [2, 1]);
     assert_eq!(store.queued(99).unwrap().len(), 1);
 }
@@ -365,7 +365,7 @@ fn moved_mail_gets_its_new_number_from_its_new_folder() {
     store.put_headers(Folder::AllMail, &[mail(1)]).unwrap();
     store.put_body(1, b"kept", "").unwrap();
     let id = store.act(&[(1, Action::Delete)], 0).unwrap()[0];
-    store.done(id).unwrap();
+    store.done(&[id]).unwrap();
     assert_eq!(store.place_of(1).unwrap(), None);
     // The number it had is somebody else's now, or nobody's.
     store.remove_uids(Folder::AllMail, &[1]).unwrap();

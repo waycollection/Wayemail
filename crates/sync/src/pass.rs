@@ -10,6 +10,9 @@ const BATCH: u32 = 500;
 /// More broken messages than this in one batch, and it's something else that's wrong.
 const MOST_BROKEN: u32 = 20;
 
+/// How many messages one command does something to.
+const MANY: usize = 200;
+
 /// How many messages that never came are asked for again in one pass.
 const MEND: usize = 50;
 
@@ -170,20 +173,50 @@ pub fn attend(
     urgent: &[u64],
     tell: &dyn Fn(Event),
 ) -> Result<(), SyncError> {
+    let mut waiting = Vec::new();
     for queued in store.queued(crate::now())? {
         // Without a number for now, it waits for one.
-        let Some((folder, uid)) = store.place_of(queued.msgid)? else {
+        if let Some((folder, uid)) = store.place_of(queued.msgid)? {
+            waiting.push((queued, folder, uid));
+        }
+    }
+    // The same done to many messages goes as one.
+    let mut groups: Vec<_> = waiting
+        .chunk_by(|(one, folder, _), (next, other, _)| one.action == next.action && folder == other)
+        .flat_map(|group| group.chunks(MANY))
+        .rev()
+        .collect();
+    while let Some(group) = groups.pop() {
+        let (first, folder, _) = &group[0];
+        let ids: Vec<i64> = group.iter().map(|(queued, ..)| queued.id).collect();
+        let mut uids: Vec<u32> = Vec::with_capacity(group.len());
+        for (queued, folder, uid) in group {
+            // An action before this may have moved it.
+            if store.place_of(queued.msgid)? == Some((*folder, *uid)) {
+                uids.push(*uid);
+            }
+        }
+        if uids.len() < group.len() {
+            if group.len() > 1 {
+                let (one, other) = group.split_at(group.len() / 2);
+                groups.extend([other, one]);
+            }
             continue;
-        };
-        match mailbox.apply(folder, uid, &queued.action) {
-            Ok(()) => store.done(queued.id)?,
+        }
+        match mailbox.apply(*folder, &uids, &first.action) {
+            Ok(()) => store.done(&ids)?,
             // Not now, or not clear: it waits for the next time, and those after it with it, so
             // that they stay in order.
             Err(ImapError::Busy(_) | ImapError::Protocol(_)) => break,
             Err(ImapError::Disconnected | ImapError::SignInRefused) => return Err(SyncError::Offline),
+            // Some of them can't be done: which?
+            Err(ImapError::Refused(_)) if group.len() > 1 => {
+                let (one, other) = group.split_at(group.len() / 2);
+                groups.extend([other, one]);
+            }
             Err(ImapError::Refused(why)) => {
-                store.undo(queued.id)?;
-                tell(Event::ActionRefused { msgid: queued.msgid, why });
+                store.undo(&ids)?;
+                tell(Event::ActionRefused { msgid: first.msgid, why });
                 tell(Event::Changed);
             }
         }

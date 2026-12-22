@@ -76,30 +76,35 @@ impl Store {
             .query_row([now], |row| row.get(0))
     }
 
-    /// Google did it.
-    pub fn done(&mut self, action: i64) -> Result<()> {
-        self.finish(action, true).map(|_| ())
+    /// Google did them.
+    pub fn done(&mut self, actions: &[i64]) -> Result<()> {
+        self.finish(actions, true).map(|_| ())
     }
 
-    /// Back to how it was: Google wouldn't do it, or the user thought better of it. Says whether
-    /// it was still waiting.
-    pub fn undo(&mut self, action: i64) -> Result<bool> {
-        self.finish(action, false)
+    /// Back to how it was: Google wouldn't do it, or the user thought better of it. Says how many
+    /// were still waiting.
+    pub fn undo(&mut self, actions: &[i64]) -> Result<usize> {
+        self.finish(actions, false)
     }
 
-    fn finish(&mut self, action: i64, worked: bool) -> Result<bool> {
+    fn finish(&mut self, actions: &[i64], worked: bool) -> Result<usize> {
         let tx = self.db.transaction()?;
-        let queued = tx
-            .query_row(&format!("DELETE FROM actions WHERE id = ?1 RETURNING {COLUMNS}"), [action], read)
-            .optional()?
-            .flatten();
-        if let Some(queued) = &queued {
-            if worked {
-                change_server(&tx, queued.msgid, &queued.action)?;
+        let mut waiting = 0;
+        for action in actions {
+            let queued = tx
+                .prepare_cached(&format!("DELETE FROM actions WHERE id = ?1 RETURNING {COLUMNS}"))?
+                .query_row([action], read)
+                .optional()?
+                .flatten();
+            if let Some(queued) = queued {
+                waiting += 1;
+                if worked {
+                    change_server(&tx, queued.msgid, &queued.action)?;
+                }
+                show(&tx, queued.msgid)?;
             }
-            show(&tx, queued.msgid)?;
         }
         tx.commit()?;
-        Ok(queued.is_some())
+        Ok(waiting)
     }
 }
