@@ -1,0 +1,17 @@
+[package]
+name = "wayemail-auth"
+description = "Signing in to Google, and keeping the token in the keyring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+futures-lite = "2"
+getrandom = "0.3"
+oo7 = { version = "0.7", default-features = false, features = ["async-std", "native_crypto"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = "3"
