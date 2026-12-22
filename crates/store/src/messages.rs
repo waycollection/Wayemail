@@ -1,7 +1,8 @@
 //! Reading and writing messages, and the views they show in.
 
-use crate::{Action, Column, Folder, Header, Place, Result, Sort, Store, SyncState, ThreadRow, View, actions};
+use crate::{Action, Column, Filter, Folder, Header, Place, Recipient, Result, Sort, Store, SyncState, ThreadRow, View, actions};
 use std::collections::HashMap;
+use crate::search;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 const INBOX: &str = "\\Inbox";
@@ -72,7 +73,7 @@ pub(crate) fn id(id: u64) -> i64 {
     id.cast_signed()
 }
 
-fn read_id(row: &Row<'_>, at: usize) -> Result<u64> {
+pub(crate) fn read_id(row: &Row<'_>, at: usize) -> Result<u64> {
     Ok(row.get::<_, i64>(at)?.cast_unsigned())
 }
 
@@ -207,8 +208,21 @@ pub(crate) fn change_server(db: &Connection, msgid: u64, action: &Action) -> Res
 }
 
 fn remove(db: &Connection, msgid: i64) -> Result<()> {
-    for table in ["messages", "views", "bodies", "actions"] {
+    for table in ["messages", "views", "bodies", "actions", "addresses"] {
         db.prepare_cached(&format!("DELETE FROM {table} WHERE msgid = ?1"))?.execute([msgid])?;
+    }
+    db.prepare_cached("DELETE FROM search WHERE rowid = ?1")?.execute([msgid])?;
+    Ok(())
+}
+
+fn keep_addresses(db: &Connection, header: &Header) -> Result<()> {
+    db.prepare_cached("DELETE FROM addresses WHERE msgid = ?1")?.execute([id(header.msgid)])?;
+    let sent = header.labels.iter().any(|label| label == SENT);
+    let from = (0, &header.from_address, &header.from_name);
+    let to = header.recipients.iter().map(|to| (if to.copied { 2 } else { 1 }, &to.address, &to.name));
+    let mut put = db.prepare_cached("INSERT INTO addresses (msgid, role, address, name, sent) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+    for (role, address, name) in std::iter::once(from).chain(to).filter(|(_, address, _)| !address.is_empty()) {
+        put.execute(params![id(header.msgid), role, address, name, sent])?;
     }
     Ok(())
 }
@@ -223,11 +237,13 @@ impl Store {
                 .execute(params![number(folder), header.uid, id(header.msgid)])?;
             tx.prepare_cached(
                 "INSERT INTO messages (msgid, thrid, uid, subject, from_name, from_address, to_whom, date, size,
-                     has_attachment, server_seen, server_starred, server_labels, folder)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                     has_attachment, server_seen, server_starred, server_labels, folder,
+                     message_id, refs, reply_to, bulk, unsubscribe)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT (msgid) DO UPDATE SET thrid = ?2, uid = ?3, subject = ?4, from_name = ?5,
                      from_address = ?6, to_whom = ?7, date = ?8, size = ?9, has_attachment = ?10,
                      server_seen = ?11, server_starred = ?12, server_labels = ?13, folder = ?14,
+                     message_id = ?15, refs = ?16, reply_to = ?17, bulk = ?18, unsubscribe = ?19,
                      has_body = CASE has_body WHEN 2 THEN 0 ELSE has_body END",
             )?
             .execute(params![
@@ -245,14 +261,22 @@ impl Store {
                 header.starred,
                 to_json(&header.labels),
                 number(folder),
+                header.message_id,
+                header.refs,
+                header.reply_to,
+                header.bulk,
+                header.unsubscribe,
             ])?;
+            keep_addresses(&tx, header)?;
+            search::index_header(&tx, header)?;
             show(&tx, header.msgid)?;
         }
         tx.commit()
     }
 
-    /// Keeps a message as it was sent, and the first of its text for the list.
-    pub fn put_body(&mut self, msgid: u64, raw: &[u8], snippet: &str) -> Result<()> {
+    /// Keeps a message as it was sent, the first of its text for the list, and all of it and its
+    /// attachments' names to be searched.
+    pub fn put_body(&mut self, msgid: u64, raw: &[u8], snippet: &str, text: &str, attachments: &str) -> Result<()> {
         let packed = zstd::encode_all(raw, 3).map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
         let tx = self.db.transaction()?;
         let known = tx.execute(
@@ -261,6 +285,7 @@ impl Store {
         )?;
         if known > 0 {
             tx.execute("INSERT OR REPLACE INTO bodies (msgid, raw) VALUES (?1, ?2)", params![id(msgid), packed])?;
+            search::index_body(&tx, msgid, text, attachments)?;
         }
         tx.commit()
     }
@@ -369,29 +394,42 @@ impl Store {
 
     /// The threads of a view, in order.
     pub fn thread_ids(&self, view: &View, sort: Sort) -> Result<Vec<u64>> {
-        Ok(self.list(view, sort)?.into_iter().map(|place| place.thrid).collect())
+        Ok(self.list(view, sort, Filter::Everything)?.into_iter().map(|place| place.thrid).collect())
     }
 
     /// The same, with what they're ordered by: to put several accounts' together.
-    pub fn list(&self, view: &View, sort: Sort) -> Result<Vec<Place>> {
+    pub fn list(&self, view: &View, sort: Sort, filter: Filter) -> Result<Vec<Place>> {
         let way = if sort.descending { "DESC" } else { "ASC" };
+        // A thread is a subscription's if its newest message here is.
+        let kept = match filter {
+            Filter::Everything => "1",
+            Filter::NoSubscriptions => "bulk = 0",
+            Filter::OnlySubscriptions => "bulk = 1",
+            Filter::Unread => "unseen = 1",
+        };
         // Where a query has one MAX, SQLite takes the other columns from that same row.
-        let query = match sort.by {
-            Column::Date => format!(
+        let query = match (sort.by, filter) {
+            (Column::Date, Filter::Everything) => format!(
                 "SELECT thrid, MAX(date) AS newest, '' FROM views WHERE label = ?1
                  GROUP BY thrid ORDER BY newest {way}, thrid {way}"
             ),
-            Column::From | Column::Subject => {
-                let by = match sort.by {
+            (by, _) => {
+                let text = match by {
                     Column::From => "CASE from_name WHEN '' THEN from_address ELSE from_name END",
-                    _ => "subject",
+                    Column::Subject => "subject",
+                    Column::Date => "''",
+                };
+                let order = match by {
+                    Column::Date => format!("newest {way}, thrid {way}"),
+                    _ => format!("text COLLATE NOCASE {way}, newest DESC"),
                 };
                 format!(
                     "SELECT thrid, newest, text FROM (
-                         SELECT v.thrid AS thrid, MAX(v.date) AS newest, {by} AS text
+                         SELECT v.thrid AS thrid, MAX(v.date) AS newest, {text} AS text, m.bulk AS bulk,
+                             EXISTS (SELECT 1 FROM messages u WHERE u.thrid = v.thrid AND u.seen = 0) AS unseen
                          FROM views v JOIN messages m ON m.msgid = v.msgid
                          WHERE v.label = ?1 GROUP BY v.thrid
-                     ) ORDER BY text COLLATE NOCASE {way}, newest DESC"
+                     ) WHERE {kept} ORDER BY {order}"
                 )
             }
         };
@@ -422,10 +460,16 @@ impl Store {
                     names.push(name);
                 }
             }
+            // What's said of a thread is said of its newest message from someone else.
+            let told = messages.iter().rev().find(|message| !message.labels.iter().any(|label| label == SENT)).unwrap_or(newest);
             let snippet = self
                 .db
                 .prepare_cached("SELECT snippet FROM messages WHERE msgid = ?1")?
                 .query_row([id(newest.msgid)], |row| row.get(0))?;
+            let (summary, deadline, priority, reason) = self
+                .db
+                .prepare_cached("SELECT summary, deadline, IFNULL(priority, 0), reason FROM messages WHERE msgid = ?1")?
+                .query_row([id(told.msgid)], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
             rows.push(ThreadRow {
                 thrid,
                 subject: messages[0].subject.clone(),
@@ -436,6 +480,11 @@ impl Store {
                 count: messages.len() as u32,
                 starred: messages.iter().any(|message| message.starred),
                 has_attachment: messages.iter().any(|message| message.has_attachment),
+                bulk: newest.bulk,
+                summary,
+                deadline,
+                priority,
+                reason,
             });
         }
         Ok(rows)
@@ -446,6 +495,9 @@ impl Store {
         let mut labels = self
             .db
             .prepare_cached("SELECT label FROM views WHERE msgid = ?1 AND label NOT IN ('', '\\Starred') AND label NOT LIKE '\\Wayemail.%' ORDER BY label")?;
+        let mut recipients = self
+            .db
+            .prepare_cached("SELECT role, address, name FROM addresses WHERE msgid = ?1 AND role > 0 ORDER BY rowid")?;
         let view = match folder {
             Folder::AllMail => "",
             Folder::Spam => SPAM,
@@ -454,7 +506,7 @@ impl Store {
         self.db
             .prepare_cached(
                 "SELECT m.msgid, m.thrid, IFNULL(uid, 0), subject, from_name, from_address, to_whom, m.date, size,
-                     seen, starred, has_attachment
+                     seen, starred, has_attachment, message_id, refs, reply_to, bulk, unsubscribe
                  FROM messages m JOIN views v ON v.label = ?2 AND v.msgid = m.msgid
                  WHERE m.thrid = ?1 ORDER BY m.date, m.msgid",
             )?
@@ -472,6 +524,16 @@ impl Store {
                     seen: row.get(9)?,
                     starred: row.get(10)?,
                     has_attachment: row.get(11)?,
+                    message_id: row.get(12)?,
+                    refs: row.get(13)?,
+                    reply_to: row.get(14)?,
+                    bulk: row.get(15)?,
+                    unsubscribe: row.get(16)?,
+                    recipients: recipients
+                        .query_map([row.get::<_, i64>(0)?], |row| {
+                            Ok(Recipient { copied: row.get::<_, i64>(0)? == 2, address: row.get(1)?, name: row.get(2)? })
+                        })?
+                        .collect::<Result<_>>()?,
                     labels: labels.query_map([row.get::<_, i64>(0)?], |row| row.get(0))?.collect::<Result<_>>()?,
                 })
             })?

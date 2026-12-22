@@ -40,7 +40,7 @@ fn ids_above_i64_max_survive() {
 fn putting_twice_keeps_one_and_its_body() {
     let (_folder, mut store) = store();
     store.put_headers(Folder::AllMail, &[mail(1)]).unwrap();
-    store.put_body(1, b"hello", "hello").unwrap();
+    store.put_body(1, b"hello", "hello", "hello", "").unwrap();
     store.put_headers(Folder::AllMail, &[Header { seen: true, uid: 9, ..mail(1) }]).unwrap();
     assert_eq!(ids(&store, &View::Inbox), [1]);
     assert_eq!(store.uids(Folder::AllMail).unwrap(), [9]);
@@ -55,7 +55,7 @@ fn threads_are_newest_first() {
     // 1 has the oldest message, and a new one.
     let reply = Header { thrid: 1, seen: true, starred: true, has_attachment: true, ..mail(4) };
     store.put_headers(Folder::AllMail, &[mail(1), mail(2), mail(3), reply]).unwrap();
-    store.put_body(4, b"x", "the newest text").unwrap();
+    store.put_body(4, b"x", "the newest text", "the newest text", "").unwrap();
     assert_eq!(ids(&store, &View::Inbox), [1, 3, 2]);
     let row = &store.rows(Folder::AllMail, &[1]).unwrap()[0];
     assert_eq!(
@@ -70,6 +70,7 @@ fn threads_are_newest_first() {
             count: 2,
             starred: true,
             has_attachment: true,
+            ..Default::default()
         }
     );
 }
@@ -220,7 +221,7 @@ fn undo_goes_back_to_what_google_said() {
 fn forget_uids_keeps_bodies() {
     let (_folder, mut store) = store();
     store.put_headers(Folder::AllMail, &[mail(1), mail(2)]).unwrap();
-    store.put_body(1, b"hello", "").unwrap();
+    store.put_body(1, b"hello", "", "", "").unwrap();
     store.set_state(Folder::AllMail, &SyncState { uidvalidity: 7, ..Default::default() }).unwrap();
     store.forget_uids(Folder::AllMail).unwrap();
     assert!(store.uids(Folder::AllMail).unwrap().is_empty());
@@ -237,7 +238,7 @@ fn forget_uids_keeps_bodies() {
 fn removed_mail_is_gone_with_its_actions() {
     let (_folder, mut store) = store();
     store.put_headers(Folder::AllMail, &[mail(1), mail(2)]).unwrap();
-    store.put_body(1, b"hello", "").unwrap();
+    store.put_body(1, b"hello", "", "", "").unwrap();
     store.act(&[(1, Action::Star(true))], 0).unwrap();
     store.remove_uids(Folder::AllMail, &[1]).unwrap();
     assert_eq!(ids(&store, &View::AllMail), [2]);
@@ -249,7 +250,7 @@ fn removed_mail_is_gone_with_its_actions() {
 fn missing_bodies_are_newest_first_and_not_too_big() {
     let (_folder, mut store) = store();
     store.put_headers(Folder::AllMail, &[mail(1), mail(2), Header { size: 9000, ..mail(3) }, mail(4), mail(5)]).unwrap();
-    store.put_body(5, b"", "").unwrap();
+    store.put_body(5, b"", "", "", "").unwrap();
     assert_eq!(store.missing_bodies(200, 5000, 10).unwrap(), [4, 2]);
     assert_eq!(store.missing_bodies(0, 5000, 1).unwrap(), [4]);
 }
@@ -326,7 +327,10 @@ fn the_first_version_is_brought_up_to_date() {
         assert_eq!(store.place_of(2).unwrap(), None);
         assert_eq!(store.rows(Folder::AllMail, &[1]).unwrap()[0].snippet, "snip");
         assert_eq!(store.queued(0).unwrap()[0].action, Action::Read(true));
-        assert_eq!(store.state(Folder::AllMail).unwrap().unwrap().highest_uid, 8);
+        let state = store.state(Folder::AllMail).unwrap().unwrap();
+        // Everything's asked for once more, for what the first versions didn't keep.
+        assert_eq!((state.highest_uid, state.backfilled_to), (8, Some(9)));
+        assert_eq!(store.unindexed(9).unwrap(), [1]);
         assert_eq!(store.state(Folder::Trash).unwrap(), None);
     }
 }
@@ -363,7 +367,7 @@ fn undoing_before_its_due_is_as_if_it_never_was() {
 fn moved_mail_gets_its_new_number_from_its_new_folder() {
     let (_folder, mut store) = store();
     store.put_headers(Folder::AllMail, &[mail(1)]).unwrap();
-    store.put_body(1, b"kept", "").unwrap();
+    store.put_body(1, b"kept", "", "", "").unwrap();
     let id = store.act(&[(1, Action::Delete)], 0).unwrap()[0];
     store.done(&[id]).unwrap();
     assert_eq!(store.place_of(1).unwrap(), None);
@@ -402,6 +406,135 @@ fn snoozed_mail_leaves_the_inbox_until_its_time() {
     assert_eq!(store.snoozed_until(500).unwrap(), [1]);
     store.snooze(1, None).unwrap();
     assert_eq!(ids(&store, &View::Inbox), [2, 1]);
+}
+
+fn to(name: &str, address: &str) -> Recipient {
+    Recipient { name: name.into(), address: address.into(), copied: false }
+}
+
+#[test]
+fn subscriptions_can_be_left_out() {
+    let (_folder, mut store) = store();
+    let news = Header { bulk: true, unsubscribe: "<https://x>".into(), ..mail(2) };
+    store.put_headers(Folder::AllMail, &[mail(1), news, Header { seen: true, ..mail(3) }]).unwrap();
+    let list = |filter| -> Vec<u64> {
+        store.list(&View::Inbox, Sort::default(), filter).unwrap().into_iter().map(|place| place.thrid).collect()
+    };
+    assert_eq!(list(Filter::Everything), [3, 2, 1]);
+    assert_eq!(list(Filter::NoSubscriptions), [3, 1]);
+    assert_eq!(list(Filter::OnlySubscriptions), [2]);
+    assert_eq!(list(Filter::Unread), [2, 1]);
+    assert!(store.rows(Folder::AllMail, &[2]).unwrap()[0].bulk);
+}
+
+#[test]
+fn searching_as_in_gmail() {
+    let (_folder, mut store) = store();
+    let mut lina = Header { from_name: "Lina Haddad".into(), from_address: "lina@example.com".into(), subject: "Hiking plan".into(), has_attachment: true, ..mail(1) };
+    lina.recipients = vec![to("Omar", "omar@example.com")];
+    let omar = Header { from_name: "Omar".into(), seen: true, starred: true, labels: vec!["Travel".into()], subject: "Re: Hiking".into(), size: 5_000_000, ..mail(2) };
+    store.put_headers(Folder::AllMail, &[lina, omar, Header { subject: "قهوة الصباح".into(), ..mail(3) }]).unwrap();
+    store.put_body(1, b"x", "", "Meet at the north car park at eight", "ridge-trail.pdf").unwrap();
+    let find = |typed: &str| -> Vec<u64> {
+        store.search(&Query::read(typed, 1000, 0), 50).unwrap().into_iter().map(|place| place.thrid).collect()
+    };
+    assert_eq!(find("hik"), [2, 1]);
+    assert_eq!(find("hiking plan"), [1]);
+    assert_eq!(find("from:lina"), [1]);
+    assert_eq!(find("from:lina@example.com"), [1]);
+    assert_eq!(find("to:omar"), [1]);
+    assert_eq!(find("\"north car\""), [1]);
+    assert!(find("\"car north\"").is_empty());
+    assert_eq!(find("hiking -plan "), [2]);
+    assert_eq!(find("filename:ridge"), [1]);
+    assert_eq!(find("has:attachment"), [1]);
+    assert_eq!(find("is:unread hiking"), [1]);
+    assert_eq!(find("is:starred"), [2]);
+    assert_eq!(find("label:travel"), [2]);
+    assert_eq!(find("in:inbox hiking"), [1]);
+    assert_eq!(find("larger:1m"), [2]);
+    assert_eq!(find("قهو"), [3]);
+    assert_eq!(find("HIKING"), [2, 1]);
+    // Dates here are from 1970's first minutes.
+    assert_eq!(find("before:1970/01/02").len(), 3);
+    assert_eq!(find("after:1970-01-02").len(), 0);
+}
+
+/// Whatever's typed is looked for, or not; it's never an error.
+#[test]
+fn nothing_typed_breaks_the_search() {
+    let (_folder, mut store) = store();
+    store.put_headers(Folder::AllMail, &[mail(1)]).unwrap();
+    for typed in ["\"", "(", "from:", "from:\"", "-", "--", "a OR", "AND", "NOT x", "*", "subject:*", "NEAR(a", "a:b:c", "{x}", "before:x", "older_than:é", "larger:x", "^", "''", "-from:x", "“a”", "\0"] {
+        store.search(&Query::read(typed, 0, 0), 5).unwrap();
+    }
+    assert!(Query::read("  ", 0, 0).is_empty());
+}
+
+#[test]
+fn people_written_to_come_first() {
+    let (_folder, mut store) = store();
+    let sent = |n: u32, address: &str, name: &str| Header { labels: vec!["\\Sent".into()], recipients: vec![to(name, address)], ..mail(n) };
+    store.put_headers(Folder::AllMail, &[
+        sent(1, "omar@example.com", "Omar Saleh"),
+        sent(2, "OMAR@example.com", ""),
+        Header { from_name: "Omnia".into(), from_address: "omnia@example.com".into(), ..mail(3) },
+        Header { from_name: "Om News".into(), from_address: "om@news.example".into(), bulk: true, ..mail(4) },
+    ]).unwrap();
+    // Again: nobody counts twice.
+    store.put_headers(Folder::AllMail, &[sent(1, "omar@example.com", "Omar Saleh")]).unwrap();
+    let found = store.people("om", 9).unwrap();
+    assert_eq!(found.iter().map(|person| person.name.as_str()).collect::<Vec<_>>(), ["Omar Saleh", "Omnia"]);
+    assert_eq!(store.people("sal", 9).unwrap()[0].address.to_lowercase(), "omar@example.com");
+    assert!(store.people("%", 9).unwrap().is_empty());
+    assert!(store.wrote_to("Omar@Example.com").unwrap() && !store.wrote_to("omnia@example.com").unwrap());
+    assert_eq!(store.habits("omar@example.com").unwrap().written, 2);
+}
+
+#[test]
+fn drafts_and_what_is_sent() {
+    let (_folder, mut store) = store();
+    let draft = store.put_draft(None, "one", 10).unwrap();
+    assert_eq!(store.put_draft(Some(draft), "two", 20).unwrap(), draft);
+    assert!(store.unsynced_drafts(19).unwrap().is_empty());
+    assert_eq!(store.unsynced_drafts(20).unwrap()[0].content, "two");
+    // Changed while its copy was on its way: still behind.
+    store.put_draft(Some(draft), "three", 30).unwrap();
+    store.draft_synced(draft, 20, Some((1, 5))).unwrap();
+    assert_eq!(store.unsynced_drafts(99).unwrap()[0].copy, Some((1, 5)));
+    store.draft_synced(draft, 30, Some((1, 6))).unwrap();
+    assert!(store.unsynced_drafts(99).unwrap().is_empty());
+    assert_eq!(store.remove_draft(draft).unwrap(), Some((1, 6)));
+
+    let message = store.send(b"raw", "me@x", &["a@x".into()], 100, "written").unwrap();
+    assert!(store.outgoing(99).unwrap().is_empty());
+    assert_eq!(store.next_outgoing(99).unwrap(), Some(100));
+    store.delay_outgoing(message, "no", 200).unwrap();
+    assert_eq!(store.outgoing(200).unwrap()[0].problem, "no");
+    assert_eq!(store.take_outgoing(message).unwrap().as_deref(), Some("written"));
+    assert_eq!(store.take_outgoing(message).unwrap(), None);
+}
+
+#[test]
+fn what_is_worked_out_shows_in_the_list() {
+    let (_folder, mut store) = store();
+    let mut mine = Header { recipients: vec![to("", "me@x")], ..mail(1) };
+    mine.labels.push("\\Important".into());
+    store.put_headers(Folder::AllMail, &[mine]).unwrap();
+    let unsorted = &store.unsorted("ME@x", 9).unwrap()[0];
+    assert!(unsorted.to_me && unsorted.important && !unsorted.answered);
+    store.set_priorities(&[(1, 0.9, "You often reply".into())]).unwrap();
+    assert!(store.unsorted("me@x", 9).unwrap().is_empty());
+    assert!(store.unsummarized(0, 9).unwrap().is_empty());
+    store.put_body(1, b"x", "", "", "").unwrap();
+    assert_eq!(store.unsummarized(0, 9).unwrap(), [1]);
+    store.set_summary(1, Some("Asks for the plan"), Some(777)).unwrap();
+    let row = &store.rows(Folder::AllMail, &[1]).unwrap()[0];
+    assert_eq!((row.summary.as_str(), row.deadline, row.reason.as_str()), ("Asks for the plan", Some(777), "You often reply"));
+    // What the user does has it looked at again.
+    store.habit("1@example.com", Habit::Deleted).unwrap();
+    assert_eq!(store.unsorted("me@x", 9).unwrap().len(), 1);
+    assert_eq!(store.habits("1@example.com").unwrap().deleted, 1);
 }
 
 /// `cargo test --release -p wayemail-store -- --ignored --nocapture`

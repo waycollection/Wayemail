@@ -5,12 +5,18 @@
 //! answer comes in, and an action Google refuses is undone by forgetting it.
 
 mod actions;
+mod mailing;
 mod messages;
+mod search;
+mod sorting;
 
 use rusqlite::Connection;
 use std::{path::Path, time::Duration};
 
+pub use mailing::{Draft, Outgoing, Person};
 pub use rusqlite::Error;
+pub use search::Query;
+pub use sorting::{Habit, Habits, Unsorted};
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A message, without its body.
@@ -23,6 +29,17 @@ pub struct Header {
     pub from_name: String,
     pub from_address: String,
     pub to: String,
+    /// Everyone it's to and copied to.
+    pub recipients: Vec<Recipient>,
+    pub message_id: String,
+    /// The ids of what it answers, first to last.
+    pub refs: String,
+    /// Where answers go, if not to who sent it.
+    pub reply_to: String,
+    /// Sent to many at once.
+    pub bulk: bool,
+    /// Where to ask to get no more of it: `List-Unsubscribe`, as it came.
+    pub unsubscribe: String,
     /// When it arrived, in seconds since 1970.
     pub date: i64,
     pub size: u32,
@@ -33,8 +50,28 @@ pub struct Header {
     pub has_attachment: bool,
 }
 
-/// A line of the list.
+/// Someone a message is to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recipient {
+    pub name: String,
+    pub address: String,
+    /// Copied to, rather than to.
+    pub copied: bool,
+}
+
+/// What's listed of a view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Filter {
+    #[default]
+    Everything,
+    /// Without what's sent to many at once.
+    NoSubscriptions,
+    OnlySubscriptions,
+    Unread,
+}
+
+/// A line of the list.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThreadRow {
     pub thrid: u64,
     pub subject: String,
@@ -45,6 +82,13 @@ pub struct ThreadRow {
     pub count: u32,
     pub starred: bool,
     pub has_attachment: bool,
+    pub bulk: bool,
+    /// One line about its newest message, by the model that runs here.
+    pub summary: String,
+    pub deadline: Option<i64>,
+    /// How likely it matters, from 0 to 1, and why.
+    pub priority: f32,
+    pub reason: String,
 }
 
 /// A thread in a list, and what it's sorted by there.
@@ -151,7 +195,8 @@ pub struct Store {
 }
 
 /// How the database came to be, one step for each version. Never change one: add another.
-const STEPS: [&str; 2] = [include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
+const STEPS: [&str; 3] =
+    [include_str!("schema_v1.sql"), include_str!("schema_v2.sql"), include_str!("schema_v3.sql")];
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
