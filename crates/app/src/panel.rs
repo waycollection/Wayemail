@@ -148,6 +148,11 @@ impl Mail {
             .child(switch("background", "Keep getting mail with the window closed", self.settings.background, |mail, on| {
                 mail.settings.background = on;
             }))
+            .child(switch("session", "Start with your session, without a window", crate::places::starts_with_session(), |_, on| {
+                if let Err(error) = crate::places::start_with_session(on) {
+                    eprintln!("wayemail: starting with the session couldn't be changed: {error}");
+                }
+            }))
             .child(
                 div().flex().pt_1().child(
                     Button::new("quit", "Quit Wayemail").on_click(|_, _, cx| cx.quit()),

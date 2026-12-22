@@ -118,7 +118,16 @@ impl Mail {
             )
             .child(div().flex_1().min_w_0())
             .child(self.status(cx))
-            .child(div().flex_none().w(px((self.width * 0.24).clamp(140., 280.))).child(self.search_field.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .w(px((self.width * 0.24).clamp(150., 290.)))
+                    .child(svg().data(icons::SEARCH).flex_none().size(px(15.)).text_color(cx.theme().secondary_label))
+                    .child(div().flex_1().min_w_0().child(self.search_field.clone())),
+            )
             .child(
                 tip(div().id("refresh-tip"), "Look for new mail", Some("Ctrl R")).child(
                     Button::icon_only("refresh", icons::REFRESH, "Look for new mail")

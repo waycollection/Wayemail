@@ -12,7 +12,38 @@ A native Gmail client for Linux and Wayland, built with
 - Its own HTML email renderer, no web browser inside.
 - Sorting and summaries by a small AI model that runs on your computer, and only ever labels.
 
-> **Status:** just starting. Nothing to install yet.
+## Install
+
+On Arch Linux, with [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD):
+
+```sh
+cd packaging/arch && makepkg -si
+```
+
+Or build it beside [waykit](https://github.com/111citex/waykit):
+
+```sh
+git clone https://github.com/111citex/waykit
+git clone https://github.com/111citex/Wayemail
+cd Wayemail && cargo build --release
+```
+
+It needs a Google client file of your own for now: make a **Desktop app** OAuth client in the
+[Google Cloud console](https://console.cloud.google.com/apis/credentials), and save its JSON file as
+`~/.config/wayemail/google-client.json`.
+
+## Keys
+
+| Key | Does |
+|---|---|
+| `j` `k` | Next, previous conversation (with Shift, selects) |
+| `e` `#` `!` | Archive, delete, mark as spam |
+| `z` | Undo |
+| `s` `l` `b` | Star, label, snooze |
+| `c` `r` `a` `f` | New message, reply, reply all, forward |
+| `/` | Search, as in Gmail: `from:lina has:attachment` |
+| `Ctrl A` | Select all |
+| `Ctrl +` `Ctrl -` `Ctrl 0` | Zoom |
 
 - [Privacy policy](PRIVACY.md)
 

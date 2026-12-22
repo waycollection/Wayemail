@@ -1,7 +1,7 @@
 //! The reading pane: the open thread as a conversation, as plain text for now.
 
 use crate::{
-    attached::Do,
+    attached::{Do, Dragged},
     composer::Answer,
     fonts, format,
     html_view::addresses,
@@ -12,7 +12,7 @@ use crate::{
 };
 use palette::IntoColor as _;
 use waykit::{
-    ActiveTheme as _, Context, FontWeight, HighlightStyle, InteractiveText, IntoElement, MotionDurationExt as _, SharedString,
+    ActiveTheme as _, Context, ExternalDragPayload, FileDragPaths, FontWeight, HighlightStyle, InteractiveText, IntoElement, MotionDurationExt as _, SharedString,
     StyledText, UnderlineStyle, Window,
     components::{Button, ButtonSize, ButtonStyle, Spinner, hover_scrollbar},
     div, ease_in_out,
@@ -317,6 +317,15 @@ impl Mail {
                         .cursor_pointer()
                         .hover_style(move |style| style.bg(hover))
                         .on_click(cx.listener(move |this, _, _, cx| this.attachment_do(account, msgid, which, Do::Open, cx)))
+                        // Out to other apps, as a file: made only once it's dragged.
+                        .on_drag(
+                            Dragged { name: name.clone().into(), mail: cx.entity().downgrade(), of: (account, msgid, which) },
+                            |dragged, at, _, cx| Dragged::chip(dragged.name.clone(), at, cx),
+                        )
+                        .external_drag_payload(|dragged: &Dragged, _, cx| {
+                            let path = dragged.file(cx)?;
+                            Some(ExternalDragPayload::Files(FileDragPaths::new([(path, false)])))
+                        })
                         .flex()
                         .items_center()
                         .gap_2()

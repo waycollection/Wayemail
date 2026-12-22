@@ -28,8 +28,9 @@ With that permission, Wayemail:
 - **Your data is sent only to Google**, over encrypted connections (TLS), to sync and send your
   mail. Wayemail has no servers. Nothing is sent to its developers or to anyone else: no
   analytics, no tracking, no advertising.
-- **Sorting and summaries run on your computer**, with a small AI model that runs locally. Your
-  mail is never sent to an AI service.
+- **Sorting and summaries run on your computer.** Summaries are off until you turn them on. Then a
+  small AI model is downloaded once from huggingface.co, which sees that download as any website
+  does, and runs locally. Your mail is never sent to an AI service.
 - **Pictures in emails** from other websites aren't loaded unless you choose to load them, so
   senders can't tell when you opened their mail.
 
@@ -42,8 +43,9 @@ mail features to you, is never sold, never used for advertising, and never read 
 
 ## Removing access
 
-You can remove Wayemail's access to your account at any time, from Wayemail (removing the
-account) or at [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
+Logging out of an account in Wayemail deletes its sign-in token and its mail from your computer.
+It changes nothing at Google and in no other app. To also take back the permission you gave, remove
+Wayemail at [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
 
 ## Contact
 

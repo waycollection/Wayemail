@@ -32,6 +32,34 @@ pub fn cache(what: &str) -> PathBuf {
     base("XDG_CACHE_HOME", ".cache").join(what)
 }
 
+/// What starts Wayemail with the session, when it's to.
+fn autostart() -> PathBuf {
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
+    config.unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config")).join("autostart/wayemail.desktop")
+}
+
+pub fn starts_with_session() -> bool {
+    autostart().exists()
+}
+
+/// Has Wayemail start with the session, without a window, or not.
+pub fn start_with_session(on: bool) -> io::Result<()> {
+    let file = autostart();
+    if !on {
+        return std::fs::remove_file(file);
+    }
+    let program = std::env::current_exe()?;
+    // Quoted as desktop files have it.
+    let program = program.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$").replace('%', "%%");
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(
+        file,
+        format!("[Desktop Entry]\nType=Application\nName=Wayemail\nComment=Gets your mail in the background\nExec=\"{program}\" --background\nIcon=wayemail\nTerminal=false\n"),
+    )
+}
+
 /// The model that sums up mail.
 pub fn model() -> PathBuf {
     base("XDG_DATA_HOME", ".local/share").join("model")

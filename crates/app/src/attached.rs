@@ -8,8 +8,11 @@ use std::{
     time::Duration,
 };
 use waykit::{
-    Context,
+    ActiveTheme as _, App, Context, Entity, IntoElement, Pixels, Point, Render, SharedString, WeakEntity, Window,
     components::{ShowToast as _, Toast, ToastKind},
+    div,
+    prelude::*,
+    px,
 };
 
 /// A name that's only a name: nothing in a message says where on this computer it goes.
@@ -70,6 +73,53 @@ pub fn keep_all(raw: &[u8], folder: &Path) -> Vec<PathBuf> {
 pub enum Do {
     Open,
     Save,
+}
+
+/// An attachment on its way to another app.
+#[derive(Clone)]
+pub struct Dragged {
+    pub name: SharedString,
+    pub mail: WeakEntity<Mail>,
+    /// The account, the message, and which of its attachments.
+    pub of: (usize, u64, usize),
+}
+
+impl Dragged {
+    /// It as a file, made now.
+    pub fn file(&self, cx: &App) -> Option<PathBuf> {
+        let (account, msgid, at) = self.of;
+        self.mail.upgrade()?.read(cx).attachment_file(account, msgid, at)
+    }
+
+    /// What's seen of it on the way.
+    pub fn chip(name: SharedString, at: Point<Pixels>, cx: &mut App) -> Entity<Chip> {
+        cx.new(|_| Chip { name, at })
+    }
+}
+
+/// Its name, held at the pointer wherever it was taken hold of, as Wayplorer's.
+pub struct Chip {
+    name: SharedString,
+    at: Point<Pixels>,
+}
+
+impl Render for Chip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div().pl(self.at.x + px(10.)).pt(self.at.y + px(6.)).child(
+            div()
+                .px_2p5()
+                .py_1()
+                .rounded(px(8.))
+                .rounded_smoothing(1.)
+                .bg(theme.raised)
+                .border_1()
+                .border_color(theme.separator)
+                .text_size(px(12.))
+                .text_color(theme.label)
+                .child(self.name.clone()),
+        )
+    }
 }
 
 impl Mail {

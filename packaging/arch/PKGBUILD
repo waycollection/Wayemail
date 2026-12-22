@@ -1,0 +1,82 @@
+# Maintainer: Mohamed A. <177125679+111citex@users.noreply.github.com>
+#
+# Wayemail, built from the latest commit. It builds against waykit, its UI toolkit, which Cargo
+# finds beside it (../waykit): both are checked out side by side.
+
+pkgname=wayemail-git
+_pkgname=wayemail
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc='A fast Gmail client for Wayland, built with waykit'
+arch=('x86_64' 'aarch64')
+url='https://github.com/111citex/Wayemail'
+license=('MPL-2.0' 'Apache-2.0')
+depends=(
+  # What it's drawn with, and the window.
+  'wayland' 'vulkan-icd-loader' 'libxkbcommon' 'fontconfig' 'freetype2'
+  'gcc-libs' 'glibc' 'expat' 'libpng' 'zlib' 'bzip2' 'brotli'
+  # Links and attachments, opened with the user's apps.
+  'xdg-utils' 'desktop-file-utils'
+  # Picking files to attach and where to save.
+  'xdg-desktop-portal'
+  # The keyring the sign-in is kept in.
+  'org.freedesktop.secrets'
+  # Certificates, as the system trusts them.
+  'ca-certificates'
+  # Arabic and other scripts, beside the system font.
+  'noto-fonts'
+)
+makedepends=('git' 'cargo' 'clang' 'mold' 'cmake')
+optdepends=(
+  'wayplorer-git: picks files and shows saved attachments, in the same looks'
+  'noto-fonts-emoji: emoji in mail'
+)
+provides=("${_pkgname}")
+conflicts=("${_pkgname}")
+options=('!lto')
+source=(
+  "Wayemail::git+https://github.com/111citex/Wayemail.git"
+  "waykit::git+https://github.com/111citex/waykit.git"
+)
+sha256sums=('SKIP' 'SKIP')
+
+pkgver() {
+  cd Wayemail
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd Wayemail
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd Wayemail
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # The repository's .cargo/config.toml builds for this machine's processor, which the summaries
+  # are several times faster for.
+  cargo build --frozen --release -p wayemail
+}
+
+check() {
+  cd Wayemail
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd Wayemail
+  install -Dm755 target/release/wayemail "${pkgdir}/usr/bin/wayemail"
+  install -Dm644 data/wayemail.desktop "${pkgdir}/usr/share/applications/wayemail.desktop"
+  for size in 64 256 512; do
+    install -Dm644 "assets/icon-${size}.png" "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/wayemail.png"
+  done
+  install -Dm644 assets/icon.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/wayemail.svg"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${_pkgname}/README.md"
+  install -Dm644 PRIVACY.md "${pkgdir}/usr/share/doc/${_pkgname}/PRIVACY.md"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 NOTICE "${pkgdir}/usr/share/licenses/${pkgname}/NOTICE"
+}
