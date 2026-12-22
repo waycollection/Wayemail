@@ -86,6 +86,24 @@ impl Page {
     }
 }
 
+/// A message's HTML as it can stand in another: only what may be shown, whole, with its styles.
+pub fn quotable(html: &str) -> String {
+    let document = dom::parse(html);
+    let mut quoted = String::with_capacity(html.len());
+    for style in &document.styles {
+        // Nothing in a style can end it.
+        if !style.contains('<') {
+            quoted.push_str("<style>");
+            quoted.push_str(style);
+            quoted.push_str("</style>");
+        }
+    }
+    for child in document.body.children() {
+        dom::write(child, &mut quoted);
+    }
+    quoted
+}
+
 /// A message, read once and laid out as often as its room changes.
 pub struct Message {
     document: dom::Document,

@@ -113,6 +113,36 @@ fn clean(nodes: &[Built], at: usize, depth: usize) -> Option<Node> {
     }
 }
 
+/// Writes a node out as HTML.
+pub fn write(node: &Node, out: &mut String) {
+    let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    match node {
+        Node::Text(text) => out.push_str(&escape(text)),
+        Node::Element { tag, attributes, children } => {
+            // A page's own frame isn't part of what's in it.
+            let safe = |name: &str| !name.is_empty() && name.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_' | ':'));
+            let framed = !matches!(tag.as_str(), "html" | "body") && safe(tag);
+            if framed {
+                out.push('<');
+                out.push_str(tag);
+                for (name, value) in attributes {
+                    let script = value.trim_start().get(..11).is_some_and(|start| start.eq_ignore_ascii_case("javascript:"));
+                    if safe(name) && !script {
+                        out.push_str(&format!(" {name}=\"{}\"", escape(value)));
+                    }
+                }
+                out.push('>');
+            }
+            for child in children {
+                write(child, out);
+            }
+            if framed && !matches!(tag.as_str(), "br" | "img" | "hr" | "wbr" | "col" | "area") {
+                out.push_str(&format!("</{tag}>"));
+            }
+        }
+    }
+}
+
 enum Raw {
     Element { name: Rc<QualName>, attributes: RefCell<Vec<Attribute>> },
     Text(RefCell<String>),

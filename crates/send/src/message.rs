@@ -47,6 +47,9 @@ pub struct Composed {
     /// The same without looks.
     pub text: String,
     pub attached: Vec<Attached>,
+    /// What it answers or forwards, put under what's written.
+    pub quote_html: String,
+    pub quote_text: String,
     /// Without its brackets, as the next two.
     pub message_id: String,
     pub answers: String,
@@ -103,9 +106,14 @@ impl Composed {
             let references = format!("{} {}", self.references, self.answers);
             message = message.header("References", HeaderType::Raw(Raw::new(ids(&references))));
         }
-        message = message.text_body(self.text.clone());
-        if !self.html.is_empty() {
-            message = message.html_body(format!("<div dir=\"auto\">{}</div>", self.html));
+        let mut text = self.text.clone();
+        if !self.quote_text.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&self.quote_text);
+        }
+        message = message.text_body(text);
+        if !self.html.is_empty() || !self.quote_html.is_empty() {
+            message = message.html_body(format!("<div dir=\"auto\">{}</div>{}", self.html, self.quote_html));
         }
         for attached in &self.attached {
             let (kind, name, bytes) = match attached {
@@ -163,6 +171,8 @@ impl Composed {
             html: message.html_bodies().collect::<Vec<_>>().join("\n"),
             text: message.text_bodies().collect::<Vec<_>>().join("\n").trim_end().into(),
             attached: attached.collect(),
+            quote_html: String::new(),
+            quote_text: String::new(),
             message_id: header("Message-ID"),
             answers: header("In-Reply-To"),
             references: header("References"),

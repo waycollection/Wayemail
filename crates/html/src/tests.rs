@@ -300,3 +300,14 @@ fn hostile_pages_end() {
     }
     assert!(began.elapsed() < std::time::Duration::from_secs(20), "{:?}", began.elapsed());
 }
+
+#[test]
+fn quoting_keeps_looks_and_drops_what_runs() {
+    let html = "<html><head><style>p{color:red}</style><script>x()</script></head><body onload=x()><p class=a onclick='x()'>1 &lt; 2 <a href=' JavaScript:x()'>b</a><br><img src=c alt='\"'></p></body></html>";
+    assert_eq!(
+        quotable(html),
+        "<style>p{color:red}</style><p class=\"a\">1 &lt; 2 <a>b</a><br><img src=\"c\" alt=\"&quot;\"></p>"
+    );
+    // Read again it's the same.
+    assert_eq!(quotable(&quotable(html)), quotable(html));
+}
