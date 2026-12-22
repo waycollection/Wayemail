@@ -1,14 +1,57 @@
 //! Wayemail: Gmail, natively.
 
+#[cfg(debug_assertions)]
+mod demo;
+mod fonts;
+mod format;
+mod icons;
+mod list;
 mod once;
 mod places;
+mod reading;
 mod settings;
+mod sidebar;
+mod thread;
+mod window;
+
+use std::path::PathBuf;
+use waykit::{App, QuitMode, Theme, application};
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--sync-once")
-        && let Err(error) = once::run()
-    {
-        eprintln!("wayemail: {error}");
-        std::process::exit(1);
+    keep_crashes();
+    let argument = std::env::args().nth(1);
+    if argument.as_deref() == Some("--sync-once") {
+        if let Err(error) = once::run() {
+            eprintln!("wayemail: {error}");
+            std::process::exit(1);
+        }
+        return;
     }
+    #[cfg(debug_assertions)]
+    let demo: Option<PathBuf> = (argument.as_deref() == Some("--demo")).then(demo::store);
+    #[cfg(not(debug_assertions))]
+    let demo: Option<PathBuf> = None;
+    application().with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
+        // The same theme and fonts as Wayplorer.
+        Theme::black().apply(cx);
+        cx.text_system().set_default_family(Some(fonts::TEXT.into()));
+        window::open(demo, cx);
+    });
+}
+
+/// Writes every crash, with where it happened, to `~/.cache/wayemail/crash.log`, as well as the
+/// terminal. It stays on this computer.
+fn keep_crashes() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write as _;
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        eprintln!("{info}\n{backtrace}");
+        let file = places::crash_log();
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder).ok();
+        }
+        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+            writeln!(log, "{}  {info}\n{backtrace}\n", jiff::Zoned::now()).ok();
+        }
+    }));
 }

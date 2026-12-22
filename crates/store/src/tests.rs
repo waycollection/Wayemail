@@ -126,6 +126,18 @@ fn labels_and_unread() {
 }
 
 #[test]
+fn unread_of_every_view_at_once() {
+    let (_folder, mut store) = store();
+    let labeled = Header { labels: vec!["Travel".into(), "\\Inbox".into()], thrid: 1, ..mail(2) };
+    store.put_headers(&[mail(1), labeled, Header { seen: true, starred: true, ..mail(3) }]).unwrap();
+    let unread = store.unread_by_view().unwrap();
+    assert_eq!(unread.get(&View::Inbox), Some(&1));
+    assert_eq!(unread.get(&View::AllMail), Some(&1));
+    assert_eq!(unread.get(&View::Label("Travel".into())), Some(&1));
+    assert_eq!(unread.get(&View::Starred), None);
+}
+
+#[test]
 fn archiving_leaves_inbox_but_not_all_mail() {
     let (_folder, mut store) = store();
     store.put_headers(&[mail(1)]).unwrap();

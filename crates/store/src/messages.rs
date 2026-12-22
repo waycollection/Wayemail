@@ -1,6 +1,7 @@
 //! Reading and writing messages, and the views they show in.
 
 use crate::{Action, Column, Header, Result, Sort, Store, SyncState, ThreadRow, View, actions};
+use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 const INBOX: &str = "\\Inbox";
@@ -19,6 +20,13 @@ impl View {
             Self::AllMail => "",
             Self::Label(name) => name,
         }
+    }
+
+    fn of(label: String) -> Self {
+        [Self::Inbox, Self::Starred, Self::Important, Self::Sent, Self::Drafts, Self::AllMail]
+            .into_iter()
+            .find(|view| view.label() == label)
+            .unwrap_or(Self::Label(label))
     }
 }
 
@@ -371,6 +379,17 @@ impl Store {
                  WHERE m.seen = 0 AND v.label = ?1",
             )?
             .query_row([view.label()], |row| row.get(0))
+    }
+
+    /// The same for every view that has any.
+    pub fn unread_by_view(&self) -> Result<HashMap<View, u32>> {
+        self.db
+            .prepare_cached(
+                "SELECT v.label, COUNT(DISTINCT v.thrid) FROM messages m JOIN views v ON v.msgid = m.msgid
+                 WHERE m.seen = 0 GROUP BY v.label",
+            )?
+            .query_map([], |row| Ok((View::of(row.get(0)?), row.get(1)?)))?
+            .collect()
     }
 
     /// The user's own labels.

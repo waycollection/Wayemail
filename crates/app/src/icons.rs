@@ -1,0 +1,66 @@
+//! Icons, outlined as Wayplorer's: 1.8 px strokes with round ends, on a 24 px grid.
+
+macro_rules! outline {
+    ($name:ident, $body:literal) => {
+        pub const $name: &[u8] = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">"##,
+            $body,
+            "</svg>"
+        )
+        .as_bytes();
+    };
+}
+
+outline!(
+    INBOX,
+    r#"<path d="M4 13.5 6.3 6.6A2 2 0 0 1 8.2 5.2h7.6a2 2 0 0 1 1.9 1.4L20 13.5V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M4 13.5h4.2l1.3 2.3h5l1.3-2.3H20"/>"#
+);
+outline!(
+    STAR,
+    r#"<path d="m12 4 2.5 5.1 5.6.8-4 4 .9 5.6-5-2.7-5 2.7.9-5.6-4-4 5.6-.8z"/>"#
+);
+outline!(IMPORTANT, r#"<path d="M4.5 6.5h10l5 5.5-5 5.5h-10L8.5 12z"/>"#);
+outline!(
+    SEND,
+    r#"<path d="M20 4 10.5 13.5M20 4l-6 16-3.5-6.5L4 10z"/>"#
+);
+outline!(
+    DRAFT,
+    r#"<path d="M14 3.5H7.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8z"/><path d="M14 3.5V8h4.5M9 12.5h6M9 16h4"/>"#
+);
+outline!(
+    TRASH,
+    r#"<path d="M4.5 6.5h15M9.5 6.5V5A1.5 1.5 0 0 1 11 3.5h2A1.5 1.5 0 0 1 14.500 5v1.5M6.5 6.5l.8 12.100a2 2 0 0 0 2 1.900h5.400a2 2 0 0 0 2-1.900l.8-12.100M10 10.500v6M14 10.500v6"/>"#
+);
+outline!(
+    LABEL,
+    r#"<path d="M4 6.500a2 2 0 0 1 2-2h7.500L20.500 12l-7 7.500H6a2 2 0 0 1-2-2z"/>"#
+);
+outline!(
+    ARCHIVE,
+    r#"<rect x="3.500" y="4.500" width="17" height="4.500" rx="1.500"/><path d="M5 9v8.500a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>"#
+);
+outline!(
+    MAIL,
+    r#"<rect x="3.500" y="5.500" width="17" height="13" rx="2.500"/><path d="m4.500 7.500 7.500 6 7.500-6"/>"#
+);
+outline!(
+    MAIL_OPEN,
+    r#"<path d="M3.500 10.500 12 4l8.500 6.500V17a2.500 2.500 0 0 1-2.500 2.500H6A2.500 2.500 0 0 1 3.500 17z"/><path d="m4.500 11.500 7.500 4.500 7.500-4.500"/>"#
+);
+outline!(
+    CLIP,
+    r#"<path d="m19 11.500-7 7a4.400 4.400 0 0 1-6.300-6.300l7.300-7.200a3 3 0 0 1 4.200 4.200l-7.200 7.200a1.500 1.500 0 0 1-2.100-2.100l6.500-6.500"/>"#
+);
+outline!(
+    REFRESH,
+    r#"<path d="M19.500 12a7.500 7.500 0 1 1-2.300-5.400M19.500 4v4h-4"/>"#
+);
+outline!(
+    SETTINGS,
+    r#"<path d="M4 7.500h9M17 7.500h3M4 16.500h3M11 16.500h9"/><circle cx="15" cy="7.500" r="2"/><circle cx="9" cy="16.500" r="2"/>"#
+);
+outline!(
+    OFFLINE,
+    r#"<path d="M4 4l16 16M8 8.300A5.500 5.500 0 0 0 7 19h10M19.700 17.500A4 4 0 0 0 17.500 11 5.500 5.500 0 0 0 12 6.500"/>"#
+);
