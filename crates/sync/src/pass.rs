@@ -1,8 +1,8 @@
-//! One pass over All Mail: what was done here goes there, and what changed there comes here.
+//! One pass over a folder: what was done here goes there, and what changed there comes here.
 
 use crate::{Event, SyncError, readable, snippet};
 use wayemail_imap::{ImapError, Mailbox};
-use wayemail_store::{Header, Store, SyncState};
+use wayemail_store::{Folder, Header, Store, SyncState};
 
 /// How many numbers are asked for at once. Some have no message any more.
 const BATCH: u32 = 500;
@@ -16,22 +16,28 @@ const MEND: usize = 50;
 /// A body bigger than this comes only when its message is opened.
 const BIG: u32 = 5 * 1024 * 1024;
 
-/// Makes the store the same as Gmail, except for bodies. Between batches, `urgent` says which
+/// Makes a folder the same here as at Gmail, except for bodies. Between batches, `urgent` says which
 /// messages someone is waiting to read.
 pub fn pass(
     mailbox: &mut dyn Mailbox,
     store: &mut Store,
+    folder: Folder,
     urgent: &mut dyn FnMut() -> Result<Vec<u64>, SyncError>,
     tell: &dyn Fn(Event),
 ) -> Result<(), SyncError> {
-    let there = mailbox.select_all_mail()?;
-    let known = store.state()?;
+    let Some(there) = mailbox.open(folder)? else {
+        return Ok(());
+    };
+    let known = store.state(folder)?;
     if known.as_ref().is_some_and(|state| state.uidvalidity != there.uidvalidity) {
-        store.forget_uids()?;
+        store.forget_uids(folder)?;
     }
+    // What was moved here by now has a number there, or was renumbered. What still has none after
+    // this is gone.
+    let moved = store.without_uid(folder)?;
     attend(mailbox, store, &urgent()?, tell)?;
 
-    let mut state = match store.state()? {
+    let mut state = match store.state(folder)? {
         Some(state) => state,
         None => {
             let state = SyncState {
@@ -40,7 +46,7 @@ pub fn pass(
                 highest_uid: there.uidnext - 1,
                 backfilled_to: Some(there.uidnext),
             };
-            store.set_state(&state)?;
+            store.set_state(folder, &state)?;
             state
         }
     };
@@ -49,22 +55,27 @@ pub fn pass(
     while state.highest_uid + 1 < there.uidnext {
         let from = state.highest_uid + 1;
         let to = (there.uidnext - 1).min(state.highest_uid.saturating_add(BATCH));
-        store.put_headers(&headers(mailbox, from, to)?)?;
+        let mut found = headers(mailbox, folder, from, to)?;
+        store.put_headers(folder, &found)?;
         state.highest_uid = to;
-        store.set_state(&state)?;
+        store.set_state(folder, &state)?;
+        found.retain(|header| !header.seen && header.labels.iter().any(|label| label == "\\Inbox"));
+        if folder == Folder::AllMail && !found.is_empty() {
+            tell(Event::NewMail(found));
+        }
         tell(Event::Changed);
         attend(mailbox, store, &urgent()?, tell)?;
     }
 
     // What changed about the rest. What isn't here yet comes as it is by then.
     if state.modseq != there.modseq {
-        let changes = mailbox.changed_since(state.modseq)?;
+        let changes = mailbox.changed_since(folder, state.modseq)?;
         for change in &changes {
-            store.update_flags(change.uid, change.seen, change.starred, &change.labels)?;
+            store.update_flags(folder, change.uid, change.seen, change.starred, &change.labels)?;
         }
         // The number from before asking: what changed meanwhile comes again rather than never.
         state.modseq = there.modseq;
-        store.set_state(&state)?;
+        store.set_state(folder, &state)?;
         if !changes.is_empty() {
             tell(Event::Changed);
         }
@@ -73,26 +84,26 @@ pub fn pass(
     // The first sync, from new to old.
     while let Some(reached) = state.backfilled_to {
         if reached <= 1 {
-            // Whatever has no number by now wasn't there.
-            store.remove_without_uid()?;
             state.backfilled_to = None;
-            store.set_state(&state)?;
+            store.set_state(folder, &state)?;
             tell(Event::Changed);
             break;
         }
         let from = reached.saturating_sub(BATCH).max(1);
-        store.put_headers(&headers(mailbox, from, reached - 1)?)?;
+        store.put_headers(folder, &headers(mailbox, folder, from, reached - 1)?)?;
         state.backfilled_to = Some(from);
-        store.set_state(&state)?;
-        tell(Event::Progress { done: store.uids()?.len() as u32, total: there.exists });
+        store.set_state(folder, &state)?;
+        if folder == Folder::AllMail {
+            tell(Event::Progress { done: store.uids(folder)?.len() as u32, total: there.exists });
+        }
         tell(Event::Changed);
         attend(mailbox, store, &urgent()?, tell)?;
     }
 
     // What's gone, and what never came.
-    let here = store.uids()?;
+    let here = store.uids(folder)?;
     if here.len() != there.exists as usize {
-        let still = mailbox.all_uids()?;
+        let still = mailbox.all_uids(folder)?;
         if still.is_empty() && there.exists > 0 {
             return Err(SyncError::Problem("Gmail's answer wasn't understood: no messages where there are some".into()));
         }
@@ -104,14 +115,14 @@ pub fn pass(
             .collect();
         let gone: Vec<u32> = here.into_iter().filter(|uid| still.binary_search(uid).is_err()).collect();
         if !gone.is_empty() {
-            store.remove_uids(&gone)?;
+            store.remove_uids(folder, &gone)?;
             tell(Event::Changed);
         }
         for uid in missing {
-            match mailbox.headers(uid, uid) {
+            match mailbox.headers(folder, uid, uid) {
                 Ok(found) if found.is_empty() => {}
                 Ok(found) => {
-                    store.put_headers(&found)?;
+                    store.put_headers(folder, &found)?;
                     tell(Event::Changed);
                 }
                 // Still broken.
@@ -120,15 +131,21 @@ pub fn pass(
             }
         }
     }
+    let still = store.without_uid(folder)?;
+    let gone: Vec<u64> = moved.into_iter().filter(|msgid| still.contains(msgid)).collect();
+    if !gone.is_empty() {
+        store.remove(&gone)?;
+        tell(Event::Changed);
+    }
     Ok(())
 }
 
 /// Headers from one number to another. Where Google can't give one, the others still come.
-fn headers(mailbox: &mut dyn Mailbox, from: u32, to: u32) -> Result<Vec<Header>, SyncError> {
+fn headers(mailbox: &mut dyn Mailbox, folder: Folder, from: u32, to: u32) -> Result<Vec<Header>, SyncError> {
     let (mut found, mut refused) = (Vec::new(), 0);
     let mut ranges = vec![(from, to)];
     while let Some((from, to)) = ranges.pop() {
-        match mailbox.headers(from, to) {
+        match mailbox.headers(folder, from, to) {
             Ok(headers) => found.extend(headers),
             Err(ImapError::Refused(why)) if from == to => {
                 refused += 1;
@@ -153,12 +170,12 @@ pub fn attend(
     urgent: &[u64],
     tell: &dyn Fn(Event),
 ) -> Result<(), SyncError> {
-    for queued in store.queued()? {
+    for queued in store.queued(crate::now())? {
         // Without a number for now, it waits for one.
-        let Some(uid) = store.uid_of(queued.msgid)? else {
+        let Some((folder, uid)) = store.place_of(queued.msgid)? else {
             continue;
         };
-        match mailbox.apply(uid, &queued.action) {
+        match mailbox.apply(folder, uid, &queued.action) {
             Ok(()) => store.done(queued.id)?,
             // Not now, or not clear: it waits for the next time, and those after it with it, so
             // that they stay in order.
@@ -172,10 +189,8 @@ pub fn attend(
         }
     }
     for &msgid in urgent {
-        if store.body(msgid)?.is_none()
-            && let Some(uid) = store.uid_of(msgid)?
-        {
-            fetch(mailbox, store, msgid, uid)?;
+        if store.body(msgid)?.is_none() && store.place_of(msgid)?.is_some() {
+            fetch(mailbox, store, msgid)?;
             tell(Event::Changed);
         }
     }
@@ -191,8 +206,8 @@ pub fn bodies(
     tell: &dyn Fn(Event),
 ) -> Result<bool, SyncError> {
     let missing = store.missing_bodies(since, BIG, limit)?;
-    for &(msgid, uid) in &missing {
-        fetch(mailbox, store, msgid, uid)?;
+    for &msgid in &missing {
+        fetch(mailbox, store, msgid)?;
     }
     if !missing.is_empty() {
         tell(Event::Changed);
@@ -200,8 +215,11 @@ pub fn bodies(
     Ok(missing.len() == limit as usize)
 }
 
-fn fetch(mailbox: &mut dyn Mailbox, store: &mut Store, msgid: u64, uid: u32) -> Result<(), SyncError> {
-    match mailbox.body(uid) {
+fn fetch(mailbox: &mut dyn Mailbox, store: &mut Store, msgid: u64) -> Result<(), SyncError> {
+    let Some((folder, uid)) = store.place_of(msgid)? else {
+        return Ok(());
+    };
+    match mailbox.body(folder, uid) {
         Ok(Some(raw)) => store.put_body(msgid, &raw, &snippet(&readable(&raw).text))?,
         // Gone, or broken: noted, or it'd be asked for again and again.
         Ok(None) | Err(ImapError::Refused(_)) => store.no_body(msgid)?,

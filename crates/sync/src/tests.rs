@@ -5,11 +5,11 @@ use std::{
     collections::BTreeMap,
     path::Path,
     rc::Rc,
-    sync::mpsc,
+    sync::{atomic::AtomicBool, mpsc},
     time::Duration,
 };
 use wayemail_imap::{Changed, Mailbox, Selected};
-use wayemail_store::{Action, Header, Sort, Store, View};
+use wayemail_store::{Action, Folder, Header, Sort, Store, View};
 
 // ---- The text of messages
 
@@ -80,6 +80,9 @@ fn attachments_are_named() {
 #[derive(Default)]
 struct Gmail {
     mail: BTreeMap<u32, (Header, u64)>,
+    /// Spam's and Trash's.
+    spam: BTreeMap<u32, (Header, u64)>,
+    trash: BTreeMap<u32, (Header, u64)>,
     uidvalidity: u32,
     uidnext: u32,
     modseq: u64,
@@ -120,6 +123,28 @@ impl Gmail {
         self.mail.insert(uid, (header, self.modseq));
     }
 
+    fn of(&mut self, folder: Folder) -> &mut BTreeMap<u32, (Header, u64)> {
+        match folder {
+            Folder::AllMail => &mut self.mail,
+            Folder::Spam => &mut self.spam,
+            Folder::Trash => &mut self.trash,
+        }
+    }
+
+    /// As Gmail does: with another number in another folder.
+    fn shift(&mut self, uid: u32, from: Folder, to: Folder) {
+        if let Some((mut header, _)) = self.of(from).remove(&uid) {
+            self.modseq += 1;
+            header.uid = self.uidnext;
+            self.uidnext += 1;
+            if to == Folder::AllMail {
+                header.labels = vec!["\\Inbox".into()];
+            }
+            let entry = (header.clone(), self.modseq);
+            self.of(to).insert(header.uid, entry);
+        }
+    }
+
     fn change(&mut self, uid: u32, how: impl FnOnce(&mut Header)) {
         self.modseq += 1;
         let (header, modseq) = self.mail.get_mut(&uid).unwrap();
@@ -140,23 +165,19 @@ impl Gmail {
 }
 
 impl Mailbox for Gmail {
-    fn select_all_mail(&mut self) -> wayemail_imap::Result<Selected> {
+    fn open(&mut self, folder: Folder) -> wayemail_imap::Result<Option<Selected>> {
         self.call()?;
-        Ok(Selected {
-            uidvalidity: self.uidvalidity,
-            uidnext: self.uidnext,
-            exists: self.mail.len() as u32,
-            modseq: self.modseq,
-        })
+        let exists = self.of(folder).len() as u32;
+        Ok(Some(Selected { uidvalidity: self.uidvalidity, uidnext: self.uidnext, exists, modseq: self.modseq }))
     }
 
-    fn headers(&mut self, from: u32, to: u32) -> wayemail_imap::Result<Vec<Header>> {
+    fn headers(&mut self, folder: Folder, from: u32, to: u32) -> wayemail_imap::Result<Vec<Header>> {
         self.call()?;
         assert!(from <= to, "{from}:{to}");
-        if self.broken.iter().any(|uid| (from..=to).contains(uid)) {
+        if folder == Folder::AllMail && self.broken.iter().any(|uid| (from..=to).contains(uid)) {
             return Err(ImapError::Refused("Some messages could not be FETCHed (Failure)".into()));
         }
-        let found: Vec<Header> = self.mail.range(from..=to).map(|(_, (header, _))| header.clone()).collect();
+        let found: Vec<Header> = self.of(folder).range(from..=to).map(|(_, (header, _))| header.clone()).collect();
         self.headers_given.extend(found.iter().map(|header| header.uid));
         if let Some(meanwhile) = self.meanwhile.take() {
             meanwhile(self);
@@ -164,18 +185,18 @@ impl Mailbox for Gmail {
         Ok(found)
     }
 
-    fn body(&mut self, uid: u32) -> wayemail_imap::Result<Option<Vec<u8>>> {
+    fn body(&mut self, folder: Folder, uid: u32) -> wayemail_imap::Result<Option<Vec<u8>>> {
         self.call()?;
         self.bodies_asked.push(uid);
         if self.broken.contains(&uid) {
             return Err(ImapError::Refused("Some messages could not be FETCHed (Failure)".into()));
         }
-        Ok(self.mail.contains_key(&uid).then(|| format!("Subject: {uid}\r\n\r\nbody {uid}").into_bytes()))
+        Ok(self.of(folder).contains_key(&uid).then(|| format!("Subject: {uid}\r\n\r\nbody {uid}").into_bytes()))
     }
 
-    fn changed_since(&mut self, modseq: u64) -> wayemail_imap::Result<Vec<Changed>> {
+    fn changed_since(&mut self, folder: Folder, modseq: u64) -> wayemail_imap::Result<Vec<Changed>> {
         self.call()?;
-        let changed = self.mail.values().filter(|(_, at)| *at > modseq);
+        let changed = self.of(folder).values().filter(|(_, at)| *at > modseq);
         Ok(changed
             .map(|(header, _)| Changed {
                 uid: header.uid,
@@ -186,24 +207,26 @@ impl Mailbox for Gmail {
             .collect())
     }
 
-    fn all_uids(&mut self) -> wayemail_imap::Result<Vec<u32>> {
+    fn all_uids(&mut self, folder: Folder) -> wayemail_imap::Result<Vec<u32>> {
         self.call()?;
-        Ok(self.mail.keys().copied().collect())
+        Ok(self.of(folder).keys().copied().collect())
     }
 
-    fn apply(&mut self, uid: u32, action: &Action) -> wayemail_imap::Result<()> {
+    fn apply(&mut self, folder: Folder, uid: u32, action: &Action) -> wayemail_imap::Result<()> {
         self.call()?;
         if let Some(error) = &self.refuses {
             return Err(error.clone());
         }
-        self.applied.push((uid, *action));
-        match action {
+        self.applied.push((uid, action.clone()));
+        match action.clone() {
             Action::Archive => self.change(uid, |header| header.labels.clear()),
-            Action::Star(on) => self.change(uid, |header| header.starred = *on),
-            Action::Read(on) => self.change(uid, |header| header.seen = *on),
-            Action::Delete => {
-                self.mail.remove(&uid);
-            }
+            Action::Star(on) => self.change(uid, |header| header.starred = on),
+            Action::Read(on) => self.change(uid, |header| header.seen = on),
+            Action::Label(label, _) => self.change(uid, |header| header.labels.push(label)),
+            Action::Inbox if folder == Folder::AllMail => self.change(uid, |header| header.labels.push("\\Inbox".into())),
+            Action::Inbox => self.shift(uid, folder, Folder::AllMail),
+            Action::Delete => self.shift(uid, folder, Folder::Trash),
+            Action::Spam => self.shift(uid, folder, Folder::Spam),
         }
         Ok(())
     }
@@ -220,7 +243,7 @@ fn file(folder: &Path) -> std::path::PathBuf {
 }
 
 fn sync(gmail: &mut Gmail, store: &mut Store) -> Result<(), SyncError> {
-    pass(gmail, store, &mut || Ok(vec![]), &|_| ())
+    pass(gmail, store, Folder::AllMail, &mut || Ok(vec![]), &|_| ())
 }
 
 fn all(store: &Store, view: &View) -> Vec<u64> {
@@ -233,14 +256,14 @@ fn all(store: &Store, view: &View) -> Vec<u64> {
 fn first_sync_brings_everything() {
     let (mut gmail, (_folder, mut store)) = (Gmail::with(1203), store());
     let events = RefCell::new(Vec::new());
-    pass(&mut gmail, &mut store, &mut || Ok(vec![]), &|event| events.borrow_mut().push(event)).unwrap();
+    pass(&mut gmail, &mut store, Folder::AllMail, &mut || Ok(vec![]), &|event| events.borrow_mut().push(event)).unwrap();
     assert_eq!(all(&store, &View::Inbox).len(), 1203);
     // The newest come first.
     assert_eq!(gmail.headers_given.iter().take(500).max(), Some(&1203));
     let events = events.into_inner();
     assert!(events.contains(&Event::Progress { done: 500, total: 1203 }), "{events:?}");
     assert!(events.contains(&Event::Changed));
-    assert_eq!(store.state().unwrap().unwrap().backfilled_to, None);
+    assert_eq!(store.state(Folder::AllMail).unwrap().unwrap().backfilled_to, None);
 }
 
 #[test]
@@ -296,7 +319,7 @@ fn changes_elsewhere_come_here() {
     gmail.mail.remove(&3);
     gmail.arrive();
     sync(&mut gmail, &mut store).unwrap();
-    assert!(store.messages(2).unwrap()[0].seen);
+    assert!(store.messages(Folder::AllMail, 2).unwrap()[0].seen);
     assert_eq!(all(&store, &View::Label("Travel".into())), [2]);
     assert_eq!(all(&store, &View::AllMail), [4, 2, 1]);
 }
@@ -322,13 +345,13 @@ fn a_star_made_while_syncing_stays_and_is_sent() {
     let mut window = Store::open(&file(folder.path())).unwrap();
     let mut starred = false;
     let mut urgent = || {
-        if !starred && !window.messages(1200).unwrap().is_empty() {
-            window.act(1200, Action::Star(true)).unwrap();
+        if !starred && !window.messages(Folder::AllMail, 1200).unwrap().is_empty() {
+            window.act(&[(1200, Action::Star(true))], 0).unwrap();
             starred = true;
         }
         Ok(vec![])
     };
-    pass(&mut gmail, &mut store, &mut urgent, &|_| ()).unwrap();
+    pass(&mut gmail, &mut store, Folder::AllMail, &mut urgent, &|_| ()).unwrap();
     assert_eq!(gmail.applied, [(1200, Action::Star(true))]);
     assert_eq!(all(&store, &View::Starred), [1200]);
     sync(&mut gmail, &mut store).unwrap();
@@ -339,26 +362,26 @@ fn a_star_made_while_syncing_stays_and_is_sent() {
 fn a_refused_action_is_undone() {
     let (mut gmail, (_folder, mut store)) = (Gmail::with(1), store());
     sync(&mut gmail, &mut store).unwrap();
-    store.act(1, Action::Archive).unwrap();
+    store.act(&[(1, Action::Archive)], 0).unwrap();
     gmail.refuses = Some(ImapError::Refused("no".into()));
     let events = RefCell::new(Vec::new());
-    pass(&mut gmail, &mut store, &mut || Ok(vec![]), &|event| events.borrow_mut().push(event)).unwrap();
+    pass(&mut gmail, &mut store, Folder::AllMail, &mut || Ok(vec![]), &|event| events.borrow_mut().push(event)).unwrap();
     assert!(events.borrow().contains(&Event::ActionRefused { msgid: 1, why: "no".into() }));
     assert_eq!(all(&store, &View::Inbox), [1]);
-    assert!(store.queued().unwrap().is_empty());
+    assert!(store.queued(0).unwrap().is_empty());
 }
 
 #[test]
 fn offline_actions_are_sent_later_in_order() {
     let (mut gmail, (_folder, mut store)) = (Gmail::with(2), store());
     sync(&mut gmail, &mut store).unwrap();
-    store.act(1, Action::Star(true)).unwrap();
-    store.act(2, Action::Delete).unwrap();
-    store.act(1, Action::Star(false)).unwrap();
+    store.act(&[(1, Action::Star(true))], 0).unwrap();
+    store.act(&[(2, Action::Delete)], 0).unwrap();
+    store.act(&[(1, Action::Star(false))], 0).unwrap();
     // Drops after the first is sent.
     gmail.calls_left = Some(2);
     assert_eq!(sync(&mut gmail, &mut store), Err(SyncError::Offline));
-    assert_eq!(store.queued().unwrap().len(), 2);
+    assert_eq!(store.queued(0).unwrap().len(), 2);
     assert_eq!(all(&store, &View::AllMail), [1]);
     gmail.calls_left = None;
     sync(&mut gmail, &mut store).unwrap();
@@ -368,7 +391,7 @@ fn offline_actions_are_sent_later_in_order() {
     );
     sync(&mut gmail, &mut store).unwrap();
     assert_eq!(all(&store, &View::AllMail), [1]);
-    assert_eq!(store.uids().unwrap(), [1]);
+    assert_eq!(store.uids(Folder::AllMail).unwrap(), [1]);
 }
 
 #[test]
@@ -376,7 +399,7 @@ fn new_uidvalidity_keeps_bodies_and_actions() {
     let (mut gmail, (_folder, mut store)) = (Gmail::with(3), store());
     sync(&mut gmail, &mut store).unwrap();
     store.put_body(2, b"kept", "kept").unwrap();
-    store.act(2, Action::Star(true)).unwrap();
+    store.act(&[(2, Action::Star(true))], 0).unwrap();
     // Google numbers what's left again, 1 is gone.
     let mail = std::mem::take(&mut gmail.mail);
     gmail.uidvalidity = 2;
@@ -386,7 +409,7 @@ fn new_uidvalidity_keeps_bodies_and_actions() {
     }
     gmail.uidnext = 14;
     sync(&mut gmail, &mut store).unwrap();
-    assert_eq!(store.uids().unwrap(), [12, 13]);
+    assert_eq!(store.uids(Folder::AllMail).unwrap(), [12, 13]);
     assert_eq!(all(&store, &View::AllMail), [3, 2]);
     assert_eq!(store.body(2).unwrap().unwrap(), b"kept");
     sync(&mut gmail, &mut store).unwrap();
@@ -404,7 +427,7 @@ fn bodies_come_newest_first_until_there_are_no_more() {
     assert!(!bodies(&mut gmail, &mut store, 2, 3, &|_| ()).unwrap());
     assert!(!bodies(&mut gmail, &mut store, 2, 3, &|_| ()).unwrap());
     assert_eq!(gmail.bodies_asked, [5, 4, 3, 2]);
-    assert_eq!(store.rows(&[5]).unwrap()[0].snippet, "body 5");
+    assert_eq!(store.rows(Folder::AllMail, &[5]).unwrap()[0].snippet, "body 5");
 }
 
 #[test]
@@ -414,6 +437,77 @@ fn an_opened_message_comes_at_once() {
     attend(&mut gmail, &mut store, &[1, 1, 99], &|_| ()).unwrap();
     assert_eq!(gmail.bodies_asked, [1]);
     assert!(store.body(1).unwrap().is_some());
+}
+
+#[test]
+fn deleted_mail_is_in_the_trash_and_can_come_back() {
+    let (mut gmail, (_folder, mut store)) = (Gmail::with(3), store());
+    let everything = |gmail: &mut Gmail, store: &mut Store| {
+        for folder in Folder::ALL {
+            pass(gmail, store, folder, &mut || Ok(vec![]), &|_| ()).unwrap();
+        }
+    };
+    everything(&mut gmail, &mut store);
+    store.put_body(2, b"kept", "").unwrap();
+    store.act(&[(2, Action::Delete)], 0).unwrap();
+    everything(&mut gmail, &mut store);
+    assert_eq!((all(&store, &View::Trash), all(&store, &View::AllMail)), (vec![2], vec![3, 1]));
+    assert_eq!(store.place_of(2).unwrap(), Some((Folder::Trash, 4)));
+    store.act(&[(2, Action::Inbox)], 0).unwrap();
+    everything(&mut gmail, &mut store);
+    everything(&mut gmail, &mut store);
+    assert_eq!((all(&store, &View::Trash), all(&store, &View::Inbox)), (vec![], vec![3, 2, 1]));
+    assert_eq!(store.body(2).unwrap().unwrap(), b"kept");
+    // The Trash emptied elsewhere, before its new number was heard of here.
+    store.act(&[(1, Action::Delete)], 0).unwrap();
+    everything(&mut gmail, &mut store);
+    gmail.trash.clear();
+    everything(&mut gmail, &mut store);
+    assert!(all(&store, &View::Trash).is_empty());
+}
+
+#[test]
+fn new_mail_is_told_of_but_not_the_first_sync() {
+    let (mut gmail, (_folder, mut store)) = (Gmail::with(3), store());
+    let new = RefCell::new(Vec::new());
+    let tell = |event| {
+        if let Event::NewMail(mail) = event {
+            new.borrow_mut().extend(mail.into_iter().map(|header| header.uid));
+        }
+    };
+    pass(&mut gmail, &mut store, Folder::AllMail, &mut || Ok(vec![]), &tell).unwrap();
+    assert!(new.borrow().is_empty());
+    (0..3).for_each(|_| gmail.arrive());
+    // Read on a phone already, and one that skipped the inbox.
+    gmail.change(5, |header| header.seen = true);
+    gmail.change(6, |header| header.labels.clear());
+    pass(&mut gmail, &mut store, Folder::AllMail, &mut || Ok(vec![]), &tell).unwrap();
+    assert_eq!(new.into_inner(), [4]);
+}
+
+/// Nothing is sent before it's due, and then without anyone asking.
+#[test]
+fn what_can_be_undone_waits() {
+    let (_folder, mut store) = store();
+    let gmail = Rc::new(RefCell::new(Gmail::with(1)));
+    let (commands, orders) = mpsc::channel();
+    sync(&mut gmail.borrow_mut(), &mut store).unwrap();
+    store.act(&[(1, Action::Archive)], now() + 2).unwrap();
+    let began = std::time::Instant::now();
+    let watching = gmail.clone();
+    let mut connect = || Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(3500));
+        commands.send(Command::Stop).ok();
+    });
+    run(&mut connect, &mut store, &orders, &AtomicBool::new(true), &|_| {
+        if began.elapsed() < Duration::from_millis(900)
+            && let Ok(gmail) = watching.try_borrow()
+        {
+            assert!(gmail.applied.is_empty());
+        }
+    });
+    assert_eq!(watching.borrow().applied, [(1, Action::Archive)]);
 }
 
 // ---- What Google won't give or do
@@ -439,7 +533,7 @@ fn refusing_everything_is_a_problem() {
     let (mut gmail, (_folder, mut store)) = (Gmail::with(600), store());
     gmail.broken = (1..=600).collect();
     assert!(matches!(sync(&mut gmail, &mut store), Err(SyncError::Problem(_))));
-    assert_eq!(store.state().unwrap().unwrap().backfilled_to, Some(601));
+    assert_eq!(store.state(Folder::AllMail).unwrap().unwrap().backfilled_to, Some(601));
 }
 
 #[test]
@@ -479,13 +573,13 @@ fn a_message_that_comes_back_has_its_text() {
 fn actions_wait_while_google_is_busy() {
     let (mut gmail, (_folder, mut store)) = (Gmail::with(2), store());
     sync(&mut gmail, &mut store).unwrap();
-    store.act(1, Action::Archive).unwrap();
+    store.act(&[(1, Action::Archive)], 0).unwrap();
     for error in [ImapError::Busy("[UNAVAILABLE] Later".into()), ImapError::Protocol("?".into())] {
         gmail.refuses = Some(error);
         gmail.arrive();
         // New mail still comes meanwhile.
         sync(&mut gmail, &mut store).unwrap();
-        assert_eq!(store.queued().unwrap().len(), 1);
+        assert_eq!(store.queued(0).unwrap().len(), 1);
         assert!(!all(&store, &View::Inbox).contains(&1));
     }
     assert_eq!(all(&store, &View::Inbox), [4, 3, 2]);
@@ -500,23 +594,23 @@ fn actions_wait_while_google_is_busy() {
 struct Shared(Rc<RefCell<Gmail>>);
 
 impl Mailbox for Shared {
-    fn select_all_mail(&mut self) -> wayemail_imap::Result<Selected> {
-        self.0.borrow_mut().select_all_mail()
+    fn open(&mut self, folder: Folder) -> wayemail_imap::Result<Option<Selected>> {
+        self.0.borrow_mut().open(folder)
     }
-    fn headers(&mut self, from: u32, to: u32) -> wayemail_imap::Result<Vec<Header>> {
-        self.0.borrow_mut().headers(from, to)
+    fn headers(&mut self, folder: Folder, from: u32, to: u32) -> wayemail_imap::Result<Vec<Header>> {
+        self.0.borrow_mut().headers(folder, from, to)
     }
-    fn body(&mut self, uid: u32) -> wayemail_imap::Result<Option<Vec<u8>>> {
-        self.0.borrow_mut().body(uid)
+    fn body(&mut self, folder: Folder, uid: u32) -> wayemail_imap::Result<Option<Vec<u8>>> {
+        self.0.borrow_mut().body(folder, uid)
     }
-    fn changed_since(&mut self, modseq: u64) -> wayemail_imap::Result<Vec<Changed>> {
-        self.0.borrow_mut().changed_since(modseq)
+    fn changed_since(&mut self, folder: Folder, modseq: u64) -> wayemail_imap::Result<Vec<Changed>> {
+        self.0.borrow_mut().changed_since(folder, modseq)
     }
-    fn all_uids(&mut self) -> wayemail_imap::Result<Vec<u32>> {
-        self.0.borrow_mut().all_uids()
+    fn all_uids(&mut self, folder: Folder) -> wayemail_imap::Result<Vec<u32>> {
+        self.0.borrow_mut().all_uids(folder)
     }
-    fn apply(&mut self, uid: u32, action: &Action) -> wayemail_imap::Result<()> {
-        self.0.borrow_mut().apply(uid, action)
+    fn apply(&mut self, folder: Folder, uid: u32, action: &Action) -> wayemail_imap::Result<()> {
+        self.0.borrow_mut().apply(folder, uid, action)
     }
 }
 
@@ -537,7 +631,7 @@ fn revoked_asks_to_sign_in_and_stops() {
         *tries.borrow_mut() += 1;
         Err(SyncError::SignInAgain)
     };
-    run(&mut connect, &mut store, &orders, &|event| events.borrow_mut().push(event));
+    run(&mut connect, &mut store, &orders, &AtomicBool::new(false), &|event| events.borrow_mut().push(event));
     assert_eq!(*tries.borrow(), 1);
     assert_eq!(events.into_inner(), [Event::SignInAgain]);
 }
@@ -561,7 +655,7 @@ fn comes_back_after_being_offline() {
         Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>)
     };
     let began = std::time::Instant::now();
-    run(&mut connect, &mut store, &orders, &|event| {
+    run(&mut connect, &mut store, &orders, &AtomicBool::new(false), &|event| {
         // Stops once the bodies are here.
         if event == Event::Changed && gmail.try_borrow().is_ok_and(|gmail| gmail.bodies_asked.len() == 3) {
             commands.send(Command::Stop).ok();
@@ -581,7 +675,7 @@ fn without_a_keyring_it_stops_asking() {
     let (_folder, mut store) = store();
     let (_commands, orders) = mpsc::channel();
     let events = RefCell::new(Vec::new());
-    run(&mut || Err(SyncError::NoKeyring), &mut store, &orders, &|event| events.borrow_mut().push(event));
+    run(&mut || Err(SyncError::NoKeyring), &mut store, &orders, &AtomicBool::new(false), &|event| events.borrow_mut().push(event));
     assert_eq!(events.into_inner(), [Event::NoKeyring]);
 }
 
@@ -600,10 +694,10 @@ fn waits_grow_when_only_bodies_fail() {
             commands.send(Command::Stop).unwrap();
         }
         // Enough calls for the pass (the first has the backfill), none for the body.
-        gmail.borrow_mut().calls_left = Some(if tries.borrow().len() == 1 { 2 } else { 1 });
+        gmail.borrow_mut().calls_left = Some(if tries.borrow().len() == 1 { 6 } else { 3 });
         Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>)
     };
-    run(&mut connect, &mut store, &orders, &|_| ());
+    run(&mut connect, &mut store, &orders, &AtomicBool::new(false), &|_| ());
     let tries = tries.into_inner();
     assert!(tries[2] - tries[1] >= Duration::from_secs(2), "{:?}", tries[2] - tries[1]);
 }
@@ -615,5 +709,5 @@ fn ends_when_nobody_can_ask() {
     let gmail = Rc::new(RefCell::new(Gmail::with(0)));
     let (commands, orders) = mpsc::channel();
     drop(commands);
-    run(&mut || Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>), &mut store, &orders, &|_| ());
+    run(&mut || Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>), &mut store, &orders, &AtomicBool::new(false), &|_| ());
 }

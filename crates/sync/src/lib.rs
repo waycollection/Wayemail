@@ -8,13 +8,19 @@ pub use pass::{bodies, pass};
 pub use text::{Readable, readable, snippet};
 pub use worker::{Command, Worker, connect, start};
 
+use std::time::SystemTime;
 use wayemail_imap::ImapError;
+use wayemail_store::Header;
 
 /// What the window is told.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// Something in the store is different.
     Changed,
+    /// Mail that arrived in the inbox and nobody has read yet.
+    NewMail(Vec<Header>),
+    /// Threads back in the inbox, as they were snoozed until now.
+    Woken(Vec<u64>),
     /// The first sync: how many messages of how many are here.
     Progress { done: u32, total: u32 },
     Offline,
@@ -36,6 +42,8 @@ pub enum SyncError {
     SignInAgain,
     NoKeyring,
     Problem(String),
+    /// The computer slept, and the connection didn't live through it.
+    Slept,
     /// Asked to stop.
     Stopped,
 }
@@ -55,6 +63,11 @@ impl From<wayemail_store::Error> for SyncError {
     fn from(error: wayemail_store::Error) -> Self {
         Self::Problem(format!("The mail on this computer can't be changed: {error}"))
     }
+}
+
+/// Seconds since 1970.
+pub fn now() -> i64 {
+    SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs().cast_signed()
 }
 
 #[cfg(test)]

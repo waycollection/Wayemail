@@ -1,18 +1,27 @@
 //! The thread that keeps one account in sync.
 
-use crate::{Event, SyncError, bodies, pass, pass::attend};
+use crate::{Event, SyncError, bodies, now, pass, pass::attend};
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
 use wayemail_auth::{AccessToken, Account, AuthError, ClientFile, RefreshToken};
-use wayemail_imap::{Client, ImapError, Mailbox, TlsStream};
-use wayemail_store::Store;
+use wayemail_imap::{Client, ImapError, Mailbox, TlsStream, slept};
+use wayemail_store::{Folder, Store};
 
-/// Until new mail is told of at once (IDLE), it's looked for this often.
-const LOOK_EVERY: Duration = Duration::from_secs(30);
+/// New mail is told of at once (IDLE). It's looked for as well: this often, or more so while
+/// nothing can tell.
+const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
+const LOOK_UNTOLD: Duration = Duration::from_secs(30);
+
+/// Servers let go of a connection that idles for half an hour.
+const IDLE_FOR: Duration = Duration::from_secs(25 * 60);
 
 /// Bodies are kept for mail this recent.
 const KEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -34,27 +43,96 @@ pub enum Command {
 pub struct Worker {
     pub commands: Sender<Command>,
     pub events: Receiver<Event>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.commands.send(Command::Stop).ok();
+    }
 }
 
 /// Starts keeping an account in sync. It ends when told to, or when the worker is dropped.
 pub fn start(client: ClientFile, account: Account, database: PathBuf) -> Worker {
     let (commands, orders) = mpsc::channel();
     let (teller, events) = mpsc::channel();
+    let (stop, told) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let mut watcher = Some(Watcher {
+        session: Session::new(client.clone(), account.clone()),
+        commands: commands.clone(),
+        stop: stop.clone(),
+        told: told.clone(),
+    });
     thread::spawn(move || {
-        let tell = |event| {
-            teller.send(event).ok();
-        };
         let mut store = match Store::open(&database) {
             Ok(store) => store,
             Err(error) => {
-                tell(Event::Problem(format!("The mail on this computer can't be opened: {error}")));
+                teller.send(Event::Problem(format!("The mail on this computer can't be opened: {error}"))).ok();
                 return;
             }
         };
+        let watcher = std::cell::RefCell::new(&mut watcher);
+        let tell = |event| {
+            // Once a pass went well, so that a problem is met, and told of, by one thread only.
+            if event == Event::UpToDate
+                && let Some(watcher) = watcher.borrow_mut().take()
+            {
+                thread::spawn(move || watcher.run());
+            }
+            teller.send(event).ok();
+        };
         let mut session = Session::new(client, account);
-        run(&mut || Ok(Box::new(session.connect()?)), &mut store, &orders, &tell);
+        run(&mut || Ok(Box::new(session.connect()?)), &mut store, &orders, &told, &tell);
     });
-    Worker { commands, events }
+    Worker { commands, events, stop }
+}
+
+/// A second connection, which only waits to be told that something happened.
+struct Watcher {
+    session: Session,
+    commands: Sender<Command>,
+    stop: Arc<AtomicBool>,
+    /// Whether it's there to be told.
+    told: Arc<AtomicBool>,
+}
+
+impl Watcher {
+    fn run(mut self) {
+        let mut failures = 0;
+        while !self.stop.load(Ordering::Relaxed) {
+            let error = match self.watch(&mut failures) {
+                Ok(()) => return,
+                Err(error) => error,
+            };
+            self.told.store(false, Ordering::Relaxed);
+            if matches!(error, SyncError::SignInAgain | SyncError::NoKeyring) {
+                return;
+            }
+            failures += 1;
+            // In pieces, to end soon after being told to.
+            let until = Instant::now() + backoff(failures);
+            while Instant::now() < until && !self.stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+
+    fn watch(&mut self, failures: &mut u32) -> Result<(), SyncError> {
+        let mut client = self.session.connect()?;
+        client.open(Folder::AllMail)?;
+        self.told.store(true, Ordering::Relaxed);
+        // What happened while nothing was watching.
+        self.commands.send(Command::SyncNow).ok();
+        loop {
+            let stop = || self.stop.load(Ordering::Relaxed);
+            let happened = client.idle(IDLE_FOR, &stop)?;
+            *failures = 0;
+            if stop() || (happened && self.commands.send(Command::SyncNow).is_err()) {
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// Connects once, for looking at an account from outside a worker.
@@ -158,27 +236,34 @@ impl Orders<'_> {
         }
     }
 
-    /// Waits until something is asked for, or the time is up.
-    fn wait(&mut self, time: Duration) -> Result<(), SyncError> {
+    /// Waits until something is asked for, or the time is up. Says whether something was.
+    fn wait(&mut self, time: Duration) -> Result<bool, SyncError> {
         match self.commands.recv_timeout(time) {
-            Ok(command) => self.take(command),
-            Err(RecvTimeoutError::Timeout) => Ok(()),
+            Ok(command) => self.take(command).map(|()| true),
+            Err(RecvTimeoutError::Timeout) => Ok(false),
             Err(RecvTimeoutError::Disconnected) => Err(SyncError::Stopped),
         }
     }
 }
 
-pub(crate) fn run(connect: Connect<'_>, store: &mut Store, commands: &Receiver<Command>, tell: &dyn Fn(Event)) {
+pub(crate) fn run(
+    connect: Connect<'_>,
+    store: &mut Store,
+    commands: &Receiver<Command>,
+    told: &AtomicBool,
+    tell: &dyn Fn(Event),
+) {
     let mut orders = Orders { commands, wanted: Vec::new(), taken: Vec::new() };
     let mut failures = 0;
     let mut last = None;
     loop {
-        let error = match stay(connect, store, &mut orders, &mut failures, &mut last, tell) {
+        let error = match stay(connect, store, &mut orders, &mut failures, &mut last, told, tell) {
             Ok(never) => match never {},
             Err(error) => error,
         };
         let event = match &error {
             SyncError::Stopped => return,
+            SyncError::Slept => continue,
             SyncError::SignInAgain => {
                 tell(Event::SignInAgain);
                 return;
@@ -213,27 +298,59 @@ fn stay(
     orders: &mut Orders<'_>,
     failures: &mut u32,
     last: &mut Option<SyncError>,
+    told: &AtomicBool,
     tell: &dyn Fn(Event),
 ) -> Result<std::convert::Infallible, SyncError> {
     let mut mailbox = connect()?;
     loop {
-        pass(&mut *mailbox, store, &mut || orders.now(), tell)?;
+        for folder in Folder::ALL {
+            pass(&mut *mailbox, store, folder, &mut || orders.now(), tell)?;
+        }
         *last = None;
         tell(Event::UpToDate);
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-        let since = now.saturating_sub(KEEP).as_secs().cast_signed();
+        let since = now() - KEEP.as_secs().cast_signed();
         let began = Instant::now();
         while bodies(&mut *mailbox, store, since, BODIES, tell)? {
             attend(&mut *mailbox, store, &orders.now()?, tell)?;
             // Many bodies take long: new mail is looked for in between.
-            if began.elapsed() > LOOK_EVERY {
+            if began.elapsed() > LOOK_UNTOLD {
                 break;
             }
         }
         // Only now: a connection that always drops at the same body is no better for its passes.
         *failures = 0;
-        if began.elapsed() <= LOOK_EVERY {
-            orders.wait(LOOK_EVERY)?;
+        if began.elapsed() > LOOK_UNTOLD {
+            continue;
+        }
+        let look = Instant::now() + if told.load(Ordering::Relaxed) { LOOK_EVERY } else { LOOK_UNTOLD };
+        // Until it's time to look, or something is asked for: seeing to what's due meanwhile.
+        loop {
+            wake(store, tell)?;
+            let due = store.next_due(now())?.map(|due| Duration::from_secs((due - now()).max(0).unsigned_abs()));
+            let left = look.saturating_duration_since(Instant::now());
+            let wait = left.min(due.unwrap_or(left)).min(LOOK_UNTOLD);
+            let before = (Instant::now(), SystemTime::now());
+            let asked = orders.wait(wait)?;
+            if slept(before) {
+                return Err(SyncError::Slept);
+            }
+            if asked || Instant::now() >= look {
+                break;
+            }
+            attend(&mut *mailbox, store, &[], tell)?;
         }
     }
+}
+
+/// Puts back in the inbox what was snoozed until now.
+fn wake(store: &mut Store, tell: &dyn Fn(Event)) -> Result<(), SyncError> {
+    let woken = store.snoozed_until(now())?;
+    for thrid in &woken {
+        store.snooze(*thrid, None)?;
+    }
+    if !woken.is_empty() {
+        tell(Event::Changed);
+        tell(Event::Woken(woken));
+    }
+    Ok(())
 }

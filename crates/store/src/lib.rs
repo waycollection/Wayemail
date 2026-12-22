@@ -57,15 +57,43 @@ pub struct SyncState {
     pub backfilled_to: Option<u32>,
 }
 
+/// Where Gmail keeps a message: in All Mail, or outside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Folder {
+    #[default]
+    AllMail,
+    Spam,
+    Trash,
+}
+
+impl Folder {
+    pub const ALL: [Self; 3] = [Self::AllMail, Self::Spam, Self::Trash];
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum View {
     Inbox,
     Starred,
+    Snoozed,
     Important,
     Sent,
     Drafts,
+    /// In All Mail, and neither in the inbox nor written here.
+    Archived,
     AllMail,
+    Spam,
+    Trash,
     Label(String),
+}
+
+impl View {
+    pub fn folder(&self) -> Folder {
+        match self {
+            Self::Spam => Folder::Spam,
+            Self::Trash => Folder::Trash,
+            _ => Folder::AllMail,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,16 +116,21 @@ impl Default for Sort {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Archive,
+    /// Back in the inbox, from wherever it is.
+    Inbox,
     Delete,
+    Spam,
     Star(bool),
     Read(bool),
+    /// Puts a label on, or takes it off.
+    Label(String, bool),
 }
 
 /// An action waiting to be sent to Google.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Queued {
     pub id: i64,
     pub msgid: u64,
@@ -108,7 +141,8 @@ pub struct Store {
     db: Connection,
 }
 
-const VERSION: i32 = 1;
+/// How the database came to be, one step for each version. Never change one: add another.
+const STEPS: [&str; 2] = [include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -121,10 +155,12 @@ impl Store {
         db.pragma_update(None, "synchronous", "NORMAL")?;
         let mut store = Self { db };
         let tx = store.db.transaction()?;
-        let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version == 0 {
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.pragma_update(None, "user_version", VERSION)?;
+        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? as usize;
+        for step in STEPS.iter().skip(version) {
+            tx.execute_batch(step)?;
+        }
+        if version < STEPS.len() {
+            tx.pragma_update(None, "user_version", STEPS.len() as u32)?;
         }
         tx.commit()?;
         Ok(store)

@@ -6,6 +6,7 @@ use std::{
     time::Instant,
 };
 use wayemail_auth::AccessToken;
+use wayemail_store::Folder;
 
 /// A server that expects lines and answers each with fixed bytes. `{tag}` in an answer becomes
 /// the command's tag.
@@ -81,6 +82,7 @@ const LIST: (&str, &str) = (
     "LIST \"\" \"*\"",
     "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
      * LIST (\\All \\HasNoChildren) \"/\" \"[Gmail]/Tous les messages\"\r\n\
+     * LIST (\\HasNoChildren \\Junk) \"/\" \"[Gmail]/Spam\"\r\n\
      * LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Corbeille\"\r\n{tag} OK Success\r\n",
 );
 const SELECT: (&str, &str) = (
@@ -92,7 +94,7 @@ const SELECT: (&str, &str) = (
 /// A client with All Mail open, for which `steps` follow.
 fn opened(steps: &[(&'static str, &str)]) -> Client<Script> {
     let mut client = client(&[&[LIST, SELECT], steps].concat());
-    client.select_all_mail().unwrap();
+    client.open(Folder::AllMail).unwrap().unwrap();
     client
 }
 
@@ -127,7 +129,7 @@ fn broken_values_are_read_as_far_as_they_go() {
 fn finds_all_mail_by_attribute() {
     let mut client = client(&[LIST, SELECT]);
     assert_eq!(
-        client.select_all_mail().unwrap(),
+        client.open(Folder::AllMail).unwrap().unwrap(),
         Selected { uidvalidity: 11, uidnext: 43, exists: 17, modseq: 9_000_000_000 }
     );
 }
@@ -136,7 +138,7 @@ fn finds_all_mail_by_attribute() {
 #[test]
 fn all_mail_hidden_is_said() {
     let mut client = client(&[(LIST.0, "* LIST () \"/\" \"INBOX\"\r\n{tag} OK Success\r\n")]);
-    let error = client.select_all_mail().unwrap_err();
+    let error = client.open(Folder::AllMail).unwrap_err();
     assert!(matches!(&error, ImapError::Refused(why) if why.contains("All Mail")), "{error:?}");
 }
 
@@ -150,7 +152,7 @@ fn headers_are_read() {
          * 17 FETCH (X-GM-THRID 5 X-GM-MSGID 6 X-GM-LABELS () UID 42 RFC822.SIZE 1 INTERNALDATE \" 1-Jan-2026 00:00:00 +0000\" FLAGS () BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 0 0 NIL NIL NIL) BODY[HEADER.FIELDS (FROM TO SUBJECT)] {{2}}\r\n\r\n)\r\n{{tag}} OK Success\r\n",
         head.len()
     );
-    let headers = opened(&[(FETCH, &reply)]).headers(41, 42).unwrap();
+    let headers = opened(&[(FETCH, &reply)]).headers(Folder::AllMail, 41, 42).unwrap();
     assert_eq!(
         headers[0],
         Header {
@@ -180,7 +182,7 @@ fn headers_are_read() {
 #[test]
 fn pictures_within_the_text_arent_attachments() {
     let reply = "* 1 FETCH (X-GM-THRID 5 X-GM-MSGID 6 X-GM-LABELS () UID 42 RFC822.SIZE 1 INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" FLAGS () BODYSTRUCTURE ((\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 0 0 NIL NIL NIL)(\"IMAGE\" \"PNG\" (\"NAME\" \"logo.png\") \"<id>\" NIL \"BASE64\" 9 NIL (\"INLINE\" (\"FILENAME\" \"logo.png\")) NIL) \"RELATED\"))\r\n{tag} OK Success\r\n";
-    let headers = opened(&[(FETCH, reply)]).headers(41, 42).unwrap();
+    let headers = opened(&[(FETCH, reply)]).headers(Folder::AllMail, 41, 42).unwrap();
     assert!(!headers[0].has_attachment);
 }
 
@@ -195,14 +197,14 @@ fn literals_split_across_reads() {
         ),
     ];
     let mut client = client_in_pieces(steps.into_iter(), 7);
-    client.select_all_mail().unwrap();
-    assert_eq!(client.body(42).unwrap().unwrap(), b"Subject: a\r\n\r\n{3}\r\n\xff)");
+    client.open(Folder::AllMail).unwrap().unwrap();
+    assert_eq!(client.body(Folder::AllMail, 42).unwrap().unwrap(), b"Subject: a\r\n\r\n{3}\r\n\xff)");
 }
 
 #[test]
 fn a_body_thats_gone_is_nothing() {
     let mut client = opened(&[("UID FETCH 42 (UID BODY.PEEK[])", "{tag} OK Success\r\n")]);
-    assert_eq!(client.body(42).unwrap(), None);
+    assert_eq!(client.body(Folder::AllMail, 42).unwrap(), None);
 }
 
 #[test]
@@ -213,7 +215,7 @@ fn changes_since() {
          * 4 FETCH (FLAGS (\\Seen))\r\n{tag} OK Success\r\n",
     )]);
     assert_eq!(
-        client.changed_since(77).unwrap(),
+        client.changed_since(Folder::AllMail, 77).unwrap(),
         [Changed { uid: 5, seen: true, starred: false, labels: vec!["\\Inbox".into()] }]
     );
 }
@@ -221,7 +223,7 @@ fn changes_since() {
 #[test]
 fn every_uid() {
     let mut client = opened(&[("UID SEARCH ALL", "* SEARCH 3 1 2\r\n{tag} OK Success\r\n")]);
-    assert_eq!(client.all_uids().unwrap(), [1, 2, 3]);
+    assert_eq!(client.all_uids(Folder::AllMail).unwrap(), [1, 2, 3]);
 }
 
 #[test]
@@ -234,12 +236,12 @@ fn actions_are_sent() {
         ("UID MOVE 42 \"[Gmail]/Corbeille\"", ok),
         ("UID STORE 42 +FLAGS.SILENT (\\Seen)", "{tag} NO [CANNOT] Not allowed\r\n"),
     ]);
-    client.apply(42, &Action::Archive).unwrap();
-    client.apply(42, &Action::Star(true)).unwrap();
-    client.apply(42, &Action::Read(false)).unwrap();
-    client.apply(42, &Action::Delete).unwrap();
+    client.apply(Folder::AllMail, 42, &Action::Archive).unwrap();
+    client.apply(Folder::AllMail, 42, &Action::Star(true)).unwrap();
+    client.apply(Folder::AllMail, 42, &Action::Read(false)).unwrap();
+    client.apply(Folder::AllMail, 42, &Action::Delete).unwrap();
     assert_eq!(
-        client.apply(42, &Action::Read(true)),
+        client.apply(Folder::AllMail, 42, &Action::Read(true)),
         Err(ImapError::Refused("[CANNOT] Not allowed".into()))
     );
 }
@@ -271,16 +273,16 @@ fn refused_sign_in() {
 #[test]
 fn closed_stream_is_disconnected() {
     let mut client = opened(&[("UID SEARCH ALL", "* SEARCH 3 1")]);
-    assert_eq!(client.all_uids(), Err(ImapError::Disconnected));
+    assert_eq!(client.all_uids(Folder::AllMail), Err(ImapError::Disconnected));
     let mut client = opened(&[("UID SEARCH ALL", "* BYE Session expired\r\n")]);
-    assert_eq!(client.all_uids(), Err(ImapError::Disconnected));
+    assert_eq!(client.all_uids(Folder::AllMail), Err(ImapError::Disconnected));
 }
 
 /// A literal can't make us set aside all of the memory.
 #[test]
 fn a_huge_literal_is_refused() {
     let mut client = opened(&[("UID SEARCH ALL", "* X {99999999999}\r\n")]);
-    assert!(matches!(client.all_uids(), Err(ImapError::Protocol(_))));
+    assert!(matches!(client.all_uids(Folder::AllMail), Err(ImapError::Protocol(_))));
 }
 
 #[test]
@@ -317,9 +319,52 @@ fn busy_and_refused_are_told_apart() {
         ("UID STORE 1 +FLAGS.SILENT (\\Seen)", "{tag} NO System Error (Failure)\r\n"),
         ("UID STORE 1 +FLAGS.SILENT (\\Seen)", "{tag} NO [NONEXISTENT] No such message\r\n"),
     ]);
-    let mut apply = || client.apply(1, &Action::Read(true)).unwrap_err();
+    let mut apply = || client.apply(Folder::AllMail, 1, &Action::Read(true)).unwrap_err();
     for _ in 0..3 {
         assert!(matches!(apply(), ImapError::Busy(_)));
     }
     assert!(matches!(apply(), ImapError::Refused(_)));
+}
+
+#[test]
+fn mail_moves_between_folders() {
+    let ok = "{tag} OK Success\r\n";
+    let selected = "* 1 EXISTS\r\n* OK [UIDVALIDITY 12] .\r\n* OK [UIDNEXT 9] .\r\n{tag} OK Selected\r\n";
+    let mut client = opened(&[
+        ("UID STORE 42 +X-GM-LABELS.SILENT (\\Inbox)", ok),
+        ("UID STORE 42 +X-GM-LABELS.SILENT (\"Clients/&BkUGMQ-\")", ok),
+        ("UID MOVE 42 \"[Gmail]/Spam\"", ok),
+        ("SELECT \"[Gmail]/Corbeille\" (CONDSTORE)", selected),
+        ("UID MOVE 8 \"INBOX\"", ok),
+        ("UID SEARCH ALL", "* SEARCH\r\n{tag} OK Success\r\n"),
+    ]);
+    client.apply(Folder::AllMail, 42, &Action::Inbox).unwrap();
+    client.apply(Folder::AllMail, 42, &Action::Label("Clients/مر".into(), true)).unwrap();
+    client.apply(Folder::AllMail, 42, &Action::Spam).unwrap();
+    client.apply(Folder::Trash, 8, &Action::Inbox).unwrap();
+    // Still there: not opened again.
+    assert_eq!(client.all_uids(Folder::Trash).unwrap(), Vec::<u32>::new());
+}
+
+#[test]
+fn labels_go_there_and_back() {
+    for label in ["Travel", "R&D", "Clients/مر", "قهوة & more ☕️", ""] {
+        assert_eq!(gmail::decode_label(gmail::encode_label(label).as_bytes()), label);
+    }
+}
+
+#[test]
+fn idling_ends_when_something_happens() {
+    let mut client = opened(&[
+        ("IDLE", "+ idling\r\n* OK Still here\r\n* 18 EXISTS\r\n"),
+        // `DONE` has no tag, and the answer is to IDLE's.
+        ("DONE", "w3 OK IDLE terminated (Success)\r\n"),
+    ]);
+    assert!(client.idle(std::time::Duration::from_secs(60), &|| false).unwrap());
+}
+
+#[test]
+fn idling_ends_when_told_to() {
+    let mut client = opened(&[("IDLE", "+ idling\r\n"), ("DONE", "w3 OK IDLE terminated (Success)\r\n")]);
+    assert!(!client.idle(std::time::Duration::from_secs(60), &|| true).unwrap());
 }

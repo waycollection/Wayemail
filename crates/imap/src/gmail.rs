@@ -2,12 +2,13 @@
 
 use crate::{
     Changed, Client, ImapError, Mailbox, Result, Selected,
+    client::Names,
     parse::{Value, values},
 };
 use base64::{Engine as _, alphabet, engine::GeneralPurpose, engine::general_purpose::NO_PAD};
 use mail_parser::MessageParser;
 use std::io::{Read, Write};
-use wayemail_store::{Action, Header};
+use wayemail_store::{Action, Folder, Header};
 
 /// Text as an argument.
 pub fn quote(text: &str) -> Result<String> {
@@ -43,6 +44,28 @@ fn decode_utf7(coded: &str) -> Option<String> {
     let bytes = GeneralPurpose::new(&alphabet::IMAP_MUTF7, NO_PAD).decode(coded).ok()?;
     let units: Vec<u16> = bytes.chunks_exact(2).map(|two| u16::from_be_bytes([two[0], two[1]])).collect();
     String::from_utf16(&units).ok()
+}
+
+/// The other way: a label's name as IMAP has it.
+pub fn encode_label(name: &str) -> String {
+    // Gmail's own labels start with a backslash and are words.
+    let mut coded = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(first) = rest.chars().next() {
+        let plain = |letter: char| (' '..='~').contains(&letter);
+        let length = rest.find(|letter: char| plain(letter) != plain(first)).unwrap_or(rest.len());
+        let (run, after) = rest.split_at(length);
+        if plain(first) {
+            coded.push_str(&run.replace('&', "&-"));
+        } else {
+            let bytes: Vec<u8> = run.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            coded.push('&');
+            coded.push_str(&GeneralPurpose::new(&alphabet::IMAP_MUTF7, NO_PAD).encode(bytes));
+            coded.push('-');
+        }
+        rest = after;
+    }
+    coded
 }
 
 /// What an answer such as `12 FETCH (UID 4 ...)` says, by name.
@@ -153,9 +176,12 @@ fn read_date(text: &[u8]) -> Option<i64> {
 }
 
 impl<S: Read + Write> Client<S> {
-    /// The folder with an attribute, such as `\All`: their names depend on the user's language.
-    fn folders(&mut self) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
-        let (mut all, mut trash) = (None, None);
+    /// The folders' names, found by what they're for.
+    fn names(&mut self) -> Result<Names> {
+        if let Some(names) = &self.names {
+            return Ok(names.clone());
+        }
+        let mut names = Names::default();
         for answer in self.command("LIST \"\" \"*\"")? {
             let values = values(&answer);
             let [list, attributes, _, name, ..] = values.as_slice() else {
@@ -164,13 +190,23 @@ impl<S: Read + Write> Client<S> {
             let has = |what: &str| attributes.list().iter().any(|attribute| attribute.is(what));
             if !list.is("LIST") {
                 continue;
-            } else if has("\\All") {
-                all = Some(name.bytes().to_vec());
-            } else if has("\\Trash") {
-                trash = Some(name.bytes().to_vec());
+            }
+            for (attribute, place) in [("\\All", &mut names.all), ("\\Junk", &mut names.spam), ("\\Trash", &mut names.trash)] {
+                if has(attribute) {
+                    *place = Some(name.bytes().to_vec());
+                }
             }
         }
-        Ok((all, trash))
+        self.names = Some(names.clone());
+        Ok(names)
+    }
+
+    /// Opens a folder unless it's the one that is.
+    fn go(&mut self, folder: Folder) -> Result<()> {
+        if self.opened != Some(folder) && self.open(folder)?.is_none() {
+            return Err(ImapError::Refused(format!("{folder:?} is hidden from IMAP in Gmail's settings")));
+        }
+        Ok(())
     }
 
     fn fetch(&mut self, command: &str) -> Result<impl Iterator<Item = Fetched> + use<S>> {
@@ -183,14 +219,21 @@ fn name(folder: &[u8]) -> Result<String> {
 }
 
 impl<S: Read + Write> Mailbox for Client<S> {
-    fn select_all_mail(&mut self) -> Result<Selected> {
-        let (all, trash) = self.folders()?;
-        self.trash = trash;
-        let all = all.ok_or_else(|| {
-            ImapError::Refused("All Mail is hidden. Turn on \"Show in IMAP\" for it in Gmail's label settings".into())
-        })?;
+    fn open(&mut self, folder: Folder) -> Result<Option<Selected>> {
+        let names = self.names()?;
+        let found = match folder {
+            Folder::AllMail => Some(names.all.ok_or_else(|| {
+                ImapError::Refused("All Mail is hidden. Turn on \"Show in IMAP\" for it in Gmail's label settings".into())
+            })?),
+            Folder::Spam => names.spam,
+            Folder::Trash => names.trash,
+        };
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        self.opened = None;
         let mut selected = Selected::default();
-        for answer in self.command(&format!("SELECT {} (CONDSTORE)", name(&all)?))? {
+        for answer in self.command(&format!("SELECT {} (CONDSTORE)", name(&found)?))? {
             let text = String::from_utf8_lossy(&answer);
             let code = |code: &str| {
                 let (_, after) = text.split_once(&format!("[{code} "))?;
@@ -208,12 +251,14 @@ impl<S: Read + Write> Mailbox for Client<S> {
             }
         }
         if selected.uidvalidity == 0 || selected.uidnext == 0 {
-            return Err(ImapError::Protocol("All Mail opened without its numbers".into()));
+            return Err(ImapError::Protocol("a folder opened without its numbers".into()));
         }
-        Ok(selected)
+        self.opened = Some(folder);
+        Ok(Some(selected))
     }
 
-    fn headers(&mut self, from: u32, to: u32) -> Result<Vec<Header>> {
+    fn headers(&mut self, folder: Folder, from: u32, to: u32) -> Result<Vec<Header>> {
+        self.go(folder)?;
         let command = format!(
             "UID FETCH {from}:{to} (UID X-GM-MSGID X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE RFC822.SIZE \
              BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT)])"
@@ -221,7 +266,8 @@ impl<S: Read + Write> Mailbox for Client<S> {
         Ok(self.fetch(&command)?.filter_map(|fetched| fetched.header()).collect())
     }
 
-    fn body(&mut self, uid: u32) -> Result<Option<Vec<u8>>> {
+    fn body(&mut self, folder: Folder, uid: u32) -> Result<Option<Vec<u8>>> {
+        self.go(folder)?;
         let mut found = self.fetch(&format!("UID FETCH {uid} (UID BODY.PEEK[])"))?;
         Ok(found.find_map(|fetched| match fetched.get("BODY[]")? {
             Value::Text(body) => Some(body.clone()),
@@ -229,7 +275,8 @@ impl<S: Read + Write> Mailbox for Client<S> {
         }))
     }
 
-    fn changed_since(&mut self, modseq: u64) -> Result<Vec<Changed>> {
+    fn changed_since(&mut self, folder: Folder, modseq: u64) -> Result<Vec<Changed>> {
+        self.go(folder)?;
         let command = format!("UID FETCH 1:* (UID FLAGS X-GM-LABELS) (CHANGEDSINCE {modseq})");
         Ok(self
             .fetch(&command)?
@@ -245,7 +292,8 @@ impl<S: Read + Write> Mailbox for Client<S> {
             .collect())
     }
 
-    fn all_uids(&mut self) -> Result<Vec<u32>> {
+    fn all_uids(&mut self, folder: Folder) -> Result<Vec<u32>> {
+        self.go(folder)?;
         let answers = self.command("UID SEARCH ALL")?;
         let found = answers.iter().filter_map(|answer| answer.strip_prefix(b"SEARCH"));
         let mut uids: Vec<u32> = found.flat_map(values).filter_map(|uid| uid.number()).collect();
@@ -253,17 +301,25 @@ impl<S: Read + Write> Mailbox for Client<S> {
         Ok(uids)
     }
 
-    fn apply(&mut self, uid: u32, action: &Action) -> Result<()> {
+    fn apply(&mut self, folder: Folder, uid: u32, action: &Action) -> Result<()> {
+        let names = self.names()?;
+        self.go(folder)?;
         let sign = |on: bool| if on { '+' } else { '-' };
+        let to = |place: Option<Vec<u8>>, what: &str| {
+            let place = place.ok_or_else(|| ImapError::Refused(format!("{what} is hidden from IMAP in Gmail's settings")))?;
+            Ok(format!("UID MOVE {uid} {}", name(&place)?))
+        };
         let command = match action {
             Action::Archive => format!("UID STORE {uid} -X-GM-LABELS.SILENT (\\Inbox)"),
+            Action::Inbox if folder == Folder::AllMail => format!("UID STORE {uid} +X-GM-LABELS.SILENT (\\Inbox)"),
+            Action::Inbox => format!("UID MOVE {uid} \"INBOX\""),
             Action::Star(on) => format!("UID STORE {uid} {}FLAGS.SILENT (\\Flagged)", sign(*on)),
             Action::Read(on) => format!("UID STORE {uid} {}FLAGS.SILENT (\\Seen)", sign(*on)),
-            Action::Delete => {
-                let trash = self.trash.as_deref();
-                let trash = trash.ok_or_else(|| ImapError::Refused("Trash is hidden from IMAP in Gmail's settings".into()))?;
-                format!("UID MOVE {uid} {}", name(trash)?)
+            Action::Label(label, on) => {
+                format!("UID STORE {uid} {}X-GM-LABELS.SILENT ({})", sign(*on), quote(&encode_label(label))?)
             }
+            Action::Delete => to(names.trash, "Trash")?,
+            Action::Spam => to(names.spam, "Spam")?,
         };
         self.command(&command).map(|_| ())
     }

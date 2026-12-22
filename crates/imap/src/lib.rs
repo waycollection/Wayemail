@@ -5,12 +5,12 @@ mod client;
 mod gmail;
 mod parse;
 
-pub use client::{Client, TlsStream, connect};
+pub use client::{Client, TlsStream, connect, slept};
 
 use std::fmt;
-use wayemail_store::{Action, Header};
+use wayemail_store::{Action, Folder, Header};
 
-/// All Mail, as it was when it was opened.
+/// A folder, as it was when it was opened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selected {
     pub uidvalidity: u32,
@@ -56,16 +56,18 @@ impl std::error::Error for ImapError {}
 
 pub type Result<T> = std::result::Result<T, ImapError>;
 
-/// All Mail at Google. Select it before anything else.
+/// An account's mail at Google.
 pub trait Mailbox {
-    fn select_all_mail(&mut self) -> Result<Selected>;
+    /// Opens a folder, for its numbers as they are now. Nothing if it's hidden from IMAP in
+    /// Gmail's settings.
+    fn open(&mut self, folder: Folder) -> Result<Option<Selected>>;
     /// Messages numbered from `from` to `to`, both included.
-    fn headers(&mut self, from: u32, to: u32) -> Result<Vec<Header>>;
+    fn headers(&mut self, folder: Folder, from: u32, to: u32) -> Result<Vec<Header>>;
     /// The whole message, without marking it read. Nothing if it's gone.
-    fn body(&mut self, uid: u32) -> Result<Option<Vec<u8>>>;
-    fn changed_since(&mut self, modseq: u64) -> Result<Vec<Changed>>;
-    fn all_uids(&mut self) -> Result<Vec<u32>>;
-    fn apply(&mut self, uid: u32, action: &Action) -> Result<()>;
+    fn body(&mut self, folder: Folder, uid: u32) -> Result<Option<Vec<u8>>>;
+    fn changed_since(&mut self, folder: Folder, modseq: u64) -> Result<Vec<Changed>>;
+    fn all_uids(&mut self, folder: Folder) -> Result<Vec<u32>>;
+    fn apply(&mut self, folder: Folder, uid: u32, action: &Action) -> Result<()>;
 }
 
 #[cfg(test)]

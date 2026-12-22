@@ -1,12 +1,34 @@
 //! Reading and writing messages, and the views they show in.
 
-use crate::{Action, Column, Header, Result, Sort, Store, SyncState, ThreadRow, View, actions};
+use crate::{Action, Column, Folder, Header, Result, Sort, Store, SyncState, ThreadRow, View, actions};
 use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 const INBOX: &str = "\\Inbox";
 const STARRED: &str = "\\Starred";
 const SENT: &str = "\\Sent";
+const DRAFT: &str = "\\Draft";
+// Not Gmail's: names of our own for the other views.
+const SNOOZED: &str = "\\Wayemail.Snoozed";
+const ARCHIVED: &str = "\\Wayemail.Archived";
+const SPAM: &str = "\\Wayemail.Spam";
+const TRASH: &str = "\\Wayemail.Trash";
+
+fn number(folder: Folder) -> i64 {
+    match folder {
+        Folder::AllMail => 0,
+        Folder::Spam => 1,
+        Folder::Trash => 2,
+    }
+}
+
+fn folder(number: i64) -> Folder {
+    match number {
+        1 => Folder::Spam,
+        2 => Folder::Trash,
+        _ => Folder::AllMail,
+    }
+}
 
 impl View {
     /// What the view is called in the `views` table.
@@ -16,14 +38,29 @@ impl View {
             Self::Starred => STARRED,
             Self::Important => "\\Important",
             Self::Sent => SENT,
-            Self::Drafts => "\\Draft",
+            Self::Drafts => DRAFT,
             Self::AllMail => "",
+            Self::Snoozed => SNOOZED,
+            Self::Archived => ARCHIVED,
+            Self::Spam => SPAM,
+            Self::Trash => TRASH,
             Self::Label(name) => name,
         }
     }
 
     fn of(label: String) -> Self {
-        [Self::Inbox, Self::Starred, Self::Important, Self::Sent, Self::Drafts, Self::AllMail]
+        [
+            Self::Inbox,
+            Self::Starred,
+            Self::Snoozed,
+            Self::Important,
+            Self::Sent,
+            Self::Drafts,
+            Self::Archived,
+            Self::AllMail,
+            Self::Spam,
+            Self::Trash,
+        ]
             .into_iter()
             .find(|view| view.label() == label)
             .unwrap_or(Self::Label(label))
@@ -51,8 +88,8 @@ fn from_json(text: &str) -> Vec<String> {
 pub(crate) fn show(db: &Connection, msgid: u64) -> Result<()> {
     let found = db
         .prepare_cached(
-            "SELECT thrid, date, server_seen, server_starred, server_labels, server_trashed
-             FROM messages WHERE msgid = ?1",
+            "SELECT m.thrid, date, server_seen, server_starred, server_labels, folder, s.thrid IS NOT NULL
+             FROM messages m LEFT JOIN snoozed s ON s.thrid = m.thrid WHERE msgid = ?1",
         )?
         .query_row([id(msgid)], |row| {
             Ok((
@@ -62,28 +99,23 @@ pub(crate) fn show(db: &Connection, msgid: u64) -> Result<()> {
                     seen: row.get(2)?,
                     starred: row.get(3)?,
                     labels: from_json(&row.get::<_, String>(4)?),
-                    trashed: row.get(5)?,
+                    folder: folder(row.get(5)?),
                 },
+                row.get::<_, bool>(6)?,
             ))
         })
         .optional()?;
-    let Some((thrid, date, mut shown)) = found else {
+    let Some((thrid, date, mut shown, snoozed)) = found else {
         return Ok(());
     };
     for queued in actions::queued_for(db, msgid)? {
-        shown.apply(queued.action);
+        shown.apply(&queued.action);
     }
     db.prepare_cached("UPDATE messages SET seen = ?2, starred = ?3 WHERE msgid = ?1")?
-        // What's deleted never counts as unread.
-        .execute(params![id(msgid), shown.seen || shown.trashed, shown.starred])?;
+        .execute(params![id(msgid), shown.seen, shown.starred])?;
     db.prepare_cached("DELETE FROM views WHERE msgid = ?1")?.execute([id(msgid)])?;
-    if shown.trashed {
-        return Ok(());
-    }
     let mut put = db.prepare_cached("INSERT OR IGNORE INTO views (label, msgid, thrid, date) VALUES (?1, ?2, ?3, ?4)")?;
-    let starred = shown.starred.then_some(STARRED);
-    let labels = shown.labels.iter().map(String::as_str).filter(|label| *label != STARRED);
-    for label in labels.chain(starred).chain([""]) {
+    for label in shown.views(snoozed) {
         put.execute(params![label, id(msgid), thrid, date])?;
     }
     Ok(())
@@ -94,39 +126,83 @@ pub(crate) struct Shown {
     pub seen: bool,
     pub starred: bool,
     pub labels: Vec<String>,
-    pub trashed: bool,
+    pub folder: Folder,
 }
 
 impl Shown {
-    pub fn apply(&mut self, action: Action) {
+    pub fn apply(&mut self, action: &Action) {
         match action {
             Action::Archive => self.labels.retain(|label| label != INBOX),
-            Action::Delete => self.trashed = true,
-            Action::Star(on) => self.starred = on,
-            Action::Read(on) => self.seen = on,
+            Action::Inbox => {
+                self.folder = Folder::AllMail;
+                self.label(INBOX, true);
+            }
+            Action::Delete => self.folder = Folder::Trash,
+            Action::Spam => self.folder = Folder::Spam,
+            Action::Star(on) => self.starred = *on,
+            Action::Read(on) => self.seen = *on,
+            Action::Label(label, on) => self.label(label, *on),
         }
+    }
+
+    fn label(&mut self, name: &str, on: bool) {
+        self.labels.retain(|label| label != name);
+        if on {
+            self.labels.push(name.into());
+        }
+    }
+
+    /// The names of the views it shows in.
+    fn views(&self, snoozed: bool) -> Vec<&str> {
+        match self.folder {
+            Folder::Spam => return vec![SPAM],
+            Folder::Trash => return vec![TRASH],
+            Folder::AllMail => {}
+        }
+        let has = |name: &str| self.labels.iter().any(|label| label == name);
+        let mut views = vec![""];
+        views.extend(self.labels.iter().map(String::as_str).filter(|label| *label != STARRED && !(snoozed && *label == INBOX)));
+        if self.starred {
+            views.push(STARRED);
+        }
+        if snoozed && has(INBOX) {
+            views.push(SNOOZED);
+        }
+        if !has(INBOX) && !has(SENT) && !has(DRAFT) {
+            views.push(ARCHIVED);
+        }
+        views
     }
 }
 
-/// Changes what Google is known to say about a message.
-pub(crate) fn change_server(db: &Connection, msgid: u64, action: Action) -> Result<()> {
-    let labels: Option<String> = db
-        .prepare_cached("SELECT server_labels FROM messages WHERE msgid = ?1")?
-        .query_row([id(msgid)], |row| row.get(0))
+/// Changes what Google is known to say about a message, once it did what was asked.
+pub(crate) fn change_server(db: &Connection, msgid: u64, action: &Action) -> Result<()> {
+    let found = db
+        .prepare_cached("SELECT server_seen, server_starred, server_labels, folder, uid FROM messages WHERE msgid = ?1")?
+        .query_row([id(msgid)], |row| {
+            Ok((
+                Shown {
+                    seen: row.get(0)?,
+                    starred: row.get(1)?,
+                    labels: from_json(&row.get::<_, String>(2)?),
+                    folder: folder(row.get(3)?),
+                },
+                row.get::<_, Option<u32>>(4)?,
+            ))
+        })
         .optional()?;
-    let Some(labels) = labels else {
+    let Some((mut state, uid)) = found else {
         return Ok(());
     };
-    match action {
-        Action::Archive => {
-            let mut labels = from_json(&labels);
-            labels.retain(|label| label != INBOX);
-            db.execute("UPDATE messages SET server_labels = ?2 WHERE msgid = ?1", params![id(msgid), to_json(&labels)])?
-        }
-        Action::Delete => db.execute("UPDATE messages SET server_trashed = 1 WHERE msgid = ?1", [id(msgid)])?,
-        Action::Star(on) => db.execute("UPDATE messages SET server_starred = ?2 WHERE msgid = ?1", params![id(msgid), on])?,
-        Action::Read(on) => db.execute("UPDATE messages SET server_seen = ?2 WHERE msgid = ?1", params![id(msgid), on])?,
-    };
+    let before = state.folder;
+    state.apply(action);
+    // Moved, it has another number, which its new folder tells.
+    let uid = uid.filter(|_| state.folder == before);
+    db.prepare_cached(
+        "UPDATE messages SET server_seen = ?2, server_starred = ?3, server_labels = ?4, folder = ?5, uid = ?6
+         WHERE msgid = ?1",
+    )?
+    .execute(params![id(msgid), state.seen, state.starred, to_json(&state.labels), number(state.folder), uid])?;
     Ok(())
 }
 
@@ -138,19 +214,20 @@ fn remove(db: &Connection, msgid: i64) -> Result<()> {
 }
 
 impl Store {
-    pub fn put_headers(&mut self, headers: &[Header]) -> Result<()> {
+    /// Keeps what a folder has.
+    pub fn put_headers(&mut self, folder: Folder, headers: &[Header]) -> Result<()> {
         let tx = self.db.transaction()?;
         for header in headers {
             // A number belongs to one message only, whatever was known before.
-            tx.prepare_cached("UPDATE messages SET uid = NULL WHERE uid = ?1 AND msgid <> ?2")?
-                .execute(params![header.uid, id(header.msgid)])?;
+            tx.prepare_cached("UPDATE messages SET uid = NULL WHERE folder = ?1 AND uid = ?2 AND msgid <> ?3")?
+                .execute(params![number(folder), header.uid, id(header.msgid)])?;
             tx.prepare_cached(
                 "INSERT INTO messages (msgid, thrid, uid, subject, from_name, from_address, to_whom, date, size,
-                     has_attachment, server_seen, server_starred, server_labels)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     has_attachment, server_seen, server_starred, server_labels, folder)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT (msgid) DO UPDATE SET thrid = ?2, uid = ?3, subject = ?4, from_name = ?5,
                      from_address = ?6, to_whom = ?7, date = ?8, size = ?9, has_attachment = ?10,
-                     server_seen = ?11, server_starred = ?12, server_labels = ?13, server_trashed = 0,
+                     server_seen = ?11, server_starred = ?12, server_labels = ?13, folder = ?14,
                      has_body = CASE has_body WHEN 2 THEN 0 ELSE has_body END",
             )?
             .execute(params![
@@ -167,6 +244,7 @@ impl Store {
                 header.seen,
                 header.starred,
                 to_json(&header.labels),
+                number(folder),
             ])?;
             show(&tx, header.msgid)?;
         }
@@ -213,14 +291,14 @@ impl Store {
     }
 
     /// What Google says now of a message it had before.
-    pub fn update_flags(&mut self, uid: u32, seen: bool, starred: bool, labels: &[String]) -> Result<()> {
+    pub fn update_flags(&mut self, folder: Folder, uid: u32, seen: bool, starred: bool, labels: &[String]) -> Result<()> {
         let tx = self.db.transaction()?;
         let msgid = tx
             .prepare_cached(
                 "UPDATE messages SET server_seen = ?2, server_starred = ?3, server_labels = ?4
-                 WHERE uid = ?1 RETURNING msgid",
+                 WHERE uid = ?1 AND folder = ?5 RETURNING msgid",
             )?
-            .query_row(params![uid, seen, starred, to_json(labels)], |row| read_id(row, 0))
+            .query_row(params![uid, seen, starred, to_json(labels), number(folder)], |row| read_id(row, 0))
             .optional()?;
         if let Some(msgid) = msgid {
             show(&tx, msgid)?;
@@ -229,12 +307,12 @@ impl Store {
     }
 
     /// Forgets messages that are gone from Google.
-    pub fn remove_uids(&mut self, uids: &[u32]) -> Result<()> {
+    pub fn remove_uids(&mut self, folder: Folder, uids: &[u32]) -> Result<()> {
         let tx = self.db.transaction()?;
         for uid in uids {
             let msgid = tx
-                .prepare_cached("SELECT msgid FROM messages WHERE uid = ?1")?
-                .query_row([uid], |row| row.get(0))
+                .prepare_cached("SELECT msgid FROM messages WHERE folder = ?1 AND uid = ?2")?
+                .query_row(params![number(folder), uid], |row| row.get(0))
                 .optional()?;
             if let Some(msgid) = msgid {
                 remove(&tx, msgid)?;
@@ -243,46 +321,49 @@ impl Store {
         tx.commit()
     }
 
-    /// Forgets what wasn't seen again after Google renumbered everything.
-    pub fn remove_without_uid(&mut self) -> Result<()> {
+    /// What's in a folder by a number that isn't known: moved there, or renumbered.
+    pub fn without_uid(&self, folder: Folder) -> Result<Vec<u64>> {
+        self.db
+            .prepare_cached("SELECT msgid FROM messages WHERE folder = ?1 AND uid IS NULL")?
+            .query_map([number(folder)], |row| read_id(row, 0))?
+            .collect()
+    }
+
+    /// Forgets messages.
+    pub fn remove(&mut self, msgids: &[u64]) -> Result<()> {
         let tx = self.db.transaction()?;
-        let gone: Vec<i64> = tx
-            .prepare("SELECT msgid FROM messages WHERE uid IS NULL")?
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<_>>()?;
-        for msgid in gone {
-            remove(&tx, msgid)?;
+        for msgid in msgids {
+            remove(&tx, id(*msgid))?;
         }
         tx.commit()
     }
 
-    /// Every message's number in All Mail, lowest first.
-    pub fn uids(&self) -> Result<Vec<u32>> {
+    /// Every message's number in a folder, lowest first.
+    pub fn uids(&self, folder: Folder) -> Result<Vec<u32>> {
         self.db
-            .prepare_cached("SELECT uid FROM messages WHERE uid IS NOT NULL ORDER BY uid")?
-            .query_map([], |row| row.get(0))?
+            .prepare_cached("SELECT uid FROM messages WHERE folder = ?1 AND uid IS NOT NULL ORDER BY uid")?
+            .query_map([number(folder)], |row| row.get(0))?
             .collect()
     }
 
-    pub fn uid_of(&self, msgid: u64) -> Result<Option<u32>> {
-        let uid = self
-            .db
-            .prepare_cached("SELECT uid FROM messages WHERE msgid = ?1")?
-            .query_row([id(msgid)], |row| row.get(0))
-            .optional()?;
-        Ok(uid.flatten())
+    /// Where Google has a message, if that's known.
+    pub fn place_of(&self, msgid: u64) -> Result<Option<(Folder, u32)>> {
+        self.db
+            .prepare_cached("SELECT folder, uid FROM messages WHERE msgid = ?1 AND uid IS NOT NULL")?
+            .query_row([id(msgid)], |row| Ok((folder(row.get(0)?), row.get(1)?)))
+            .optional()
     }
 
-    /// Messages from `since` on whose body isn't kept, newest first: their ids and numbers.
-    pub fn missing_bodies(&self, since: i64, max_size: u32, limit: u32) -> Result<Vec<(u64, u32)>> {
+    /// Messages from `since` on whose body isn't kept, newest first.
+    pub fn missing_bodies(&self, since: i64, max_size: u32, limit: u32) -> Result<Vec<u64>> {
         self.db
             .prepare_cached(
-                "SELECT msgid, uid FROM messages
+                "SELECT msgid FROM messages
                  WHERE has_body = 0 AND date >= ?1 AND size <= ?2 AND uid IS NOT NULL
                      AND EXISTS (SELECT 1 FROM views v WHERE v.label = '' AND v.msgid = messages.msgid)
                  ORDER BY date DESC LIMIT ?3",
             )?
-            .query_map(params![since, max_size, limit], |row| Ok((read_id(row, 0)?, row.get(1)?)))?
+            .query_map(params![since, max_size, limit], |row| read_id(row, 0))?
             .collect()
     }
 
@@ -316,10 +397,11 @@ impl Store {
     }
 
     /// The lines of the list for these threads. One that's gone meanwhile is left out.
-    pub fn rows(&self, ids: &[u64]) -> Result<Vec<ThreadRow>> {
+    /// Of a thread, only what's in `folder` counts.
+    pub fn rows(&self, folder: Folder, ids: &[u64]) -> Result<Vec<ThreadRow>> {
         let mut rows = Vec::with_capacity(ids.len());
         for &thrid in ids {
-            let messages = self.messages(thrid)?;
+            let messages = self.messages(folder, thrid)?;
             let Some(newest) = messages.last() else {
                 continue;
             };
@@ -354,19 +436,24 @@ impl Store {
         Ok(rows)
     }
 
-    /// A thread's messages, oldest first.
-    pub fn messages(&self, thrid: u64) -> Result<Vec<Header>> {
+    /// A thread's messages in a folder, oldest first.
+    pub fn messages(&self, folder: Folder, thrid: u64) -> Result<Vec<Header>> {
         let mut labels = self
             .db
-            .prepare_cached("SELECT label FROM views WHERE msgid = ?1 AND label NOT IN ('', '\\Starred') ORDER BY label")?;
+            .prepare_cached("SELECT label FROM views WHERE msgid = ?1 AND label NOT IN ('', '\\Starred') AND label NOT LIKE '\\Wayemail.%' ORDER BY label")?;
+        let view = match folder {
+            Folder::AllMail => "",
+            Folder::Spam => SPAM,
+            Folder::Trash => TRASH,
+        };
         self.db
             .prepare_cached(
                 "SELECT m.msgid, m.thrid, IFNULL(uid, 0), subject, from_name, from_address, to_whom, m.date, size,
                      seen, starred, has_attachment
-                 FROM messages m JOIN views v ON v.label = '' AND v.msgid = m.msgid
+                 FROM messages m JOIN views v ON v.label = ?2 AND v.msgid = m.msgid
                  WHERE m.thrid = ?1 ORDER BY m.date, m.msgid",
             )?
-            .query_map([id(thrid)], |row| {
+            .query_map(params![id(thrid), view], |row| {
                 Ok(Header {
                     msgid: read_id(row, 0)?,
                     thrid: read_id(row, 1)?,
@@ -418,9 +505,10 @@ impl Store {
             .collect()
     }
 
-    pub fn state(&self) -> Result<Option<SyncState>> {
+    pub fn state(&self, folder: Folder) -> Result<Option<SyncState>> {
         self.db
-            .query_row("SELECT uidvalidity, modseq, highest_uid, backfilled_to FROM sync", [], |row| {
+            .prepare_cached("SELECT uidvalidity, modseq, highest_uid, backfilled_to FROM sync WHERE folder = ?1")?
+            .query_row([number(folder)], |row| {
                 Ok(SyncState {
                     uidvalidity: row.get(0)?,
                     modseq: read_id(row, 1)?,
@@ -431,20 +519,45 @@ impl Store {
             .optional()
     }
 
-    pub fn set_state(&mut self, state: &SyncState) -> Result<()> {
+    pub fn set_state(&mut self, folder: Folder, state: &SyncState) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO sync (only_one, uidvalidity, modseq, highest_uid, backfilled_to)
-             VALUES (1, ?1, ?2, ?3, ?4)",
-            params![state.uidvalidity, id(state.modseq), state.highest_uid, state.backfilled_to],
+            "INSERT OR REPLACE INTO sync (folder, uidvalidity, modseq, highest_uid, backfilled_to)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![number(folder), state.uidvalidity, id(state.modseq), state.highest_uid, state.backfilled_to],
         )?;
         Ok(())
     }
 
-    /// Google renumbered everything: numbers are forgotten, mail and its bodies aren't.
-    pub fn forget_uids(&mut self) -> Result<()> {
+    /// Google renumbered a folder: numbers are forgotten, mail and its bodies aren't.
+    pub fn forget_uids(&mut self, folder: Folder) -> Result<()> {
         let tx = self.db.transaction()?;
-        tx.execute("UPDATE messages SET uid = NULL", [])?;
-        tx.execute("DELETE FROM sync", [])?;
+        tx.execute("UPDATE messages SET uid = NULL WHERE folder = ?1", [number(folder)])?;
+        tx.execute("DELETE FROM sync WHERE folder = ?1", [number(folder)])?;
         tx.commit()
+    }
+
+    /// Takes a thread out of the inbox until a time, or with nothing, back in.
+    pub fn snooze(&mut self, thrid: u64, until: Option<i64>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        match until {
+            Some(until) => tx.execute("INSERT OR REPLACE INTO snoozed (thrid, until) VALUES (?1, ?2)", params![id(thrid), until])?,
+            None => tx.execute("DELETE FROM snoozed WHERE thrid = ?1", [id(thrid)])?,
+        };
+        let messages: Vec<i64> = tx
+            .prepare_cached("SELECT msgid FROM messages WHERE thrid = ?1")?
+            .query_map([id(thrid)], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        for msgid in messages {
+            show(&tx, msgid.cast_unsigned())?;
+        }
+        tx.commit()
+    }
+
+    /// The threads whose time has come.
+    pub fn snoozed_until(&self, now: i64) -> Result<Vec<u64>> {
+        self.db
+            .prepare_cached("SELECT thrid FROM snoozed WHERE until <= ?1")?
+            .query_map([now], |row| read_id(row, 0))?
+            .collect()
     }
 }

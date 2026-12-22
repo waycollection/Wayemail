@@ -7,12 +7,13 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustls_platform_verifier::ConfigVerifierExt as _;
 use std::{
-    io::{BufRead as _, BufReader, Read, Write},
+    io::{BufRead as _, BufReader, ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs as _},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 use wayemail_auth::AccessToken;
+use wayemail_store::Folder;
 
 const HOST: &str = "imap.gmail.com";
 const PORT: u16 = 993;
@@ -37,8 +38,17 @@ pub type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 pub struct Client<S: Read + Write> {
     stream: BufReader<S>,
     commands: u32,
-    /// The folder with `\Trash`, once All Mail was opened.
-    pub(crate) trash: Option<Vec<u8>>,
+    /// What the folders are called, once that was asked.
+    pub(crate) names: Option<Names>,
+    pub(crate) opened: Option<Folder>,
+}
+
+/// The folders' names: they depend on the user's language.
+#[derive(Clone, Default)]
+pub(crate) struct Names {
+    pub all: Option<Vec<u8>>,
+    pub spam: Option<Vec<u8>>,
+    pub trash: Option<Vec<u8>>,
 }
 
 /// Connects to Gmail, with its certificate checked as the system does.
@@ -58,6 +68,11 @@ pub fn connect() -> Result<Client<TlsStream>> {
     Client::new(rustls::StreamOwned::new(session, stream))
 }
 
+/// Whether the computer slept since then: the clock went on, and the time spent awake didn't.
+pub fn slept((awake, clock): (Instant, SystemTime)) -> bool {
+    clock.elapsed().is_ok_and(|elapsed| elapsed > awake.elapsed() + Duration::from_secs(30))
+}
+
 fn lost(_: std::io::Error) -> ImapError {
     ImapError::Disconnected
 }
@@ -68,7 +83,8 @@ impl<S: Read + Write> Client<S> {
         let mut client = Self {
             stream: BufReader::new(stream),
             commands: 0,
-            trash: None,
+            names: None,
+            opened: None,
         };
         let greeting = client.answer()?;
         if !greeting.starts_with(b"* OK") {
@@ -122,6 +138,50 @@ impl<S: Read + Write> Client<S> {
                     "NO" => Err(ImapError::Refused(why.into())),
                     _ => Err(ImapError::Protocol(why.into())),
                 };
+            }
+        }
+    }
+
+    /// Waits until something happens in the open folder, or until `patience` has passed; `stop` is
+    /// looked at each time the stream's own patience runs out. Says whether something did.
+    pub fn idle(&mut self, patience: Duration, stop: &dyn Fn() -> bool) -> Result<bool> {
+        self.commands += 1;
+        let tag = format!("w{} ", self.commands);
+        self.send(&format!("{tag}IDLE\r\n"))?;
+        let (began, mut looked) = (Instant::now(), (Instant::now(), SystemTime::now()));
+        let (mut line, mut happened, mut ending) = (Vec::new(), false, false);
+        loop {
+            match self.stream.read_until(b'\n', &mut line) {
+                Ok(0) => return Err(ImapError::Disconnected),
+                Ok(_) if !line.ends_with(b"\n") => return Err(ImapError::Disconnected),
+                Ok(_) => {
+                    if line.starts_with(b"* BYE") {
+                        return Err(ImapError::Disconnected);
+                    } else if let Some(result) = line.strip_prefix(tag.as_bytes()) {
+                        return match result.starts_with(b"OK") {
+                            true => Ok(happened),
+                            false => Err(ImapError::Refused(String::from_utf8_lossy(result).trim().into())),
+                        };
+                    }
+                    let text = String::from_utf8_lossy(&line).to_ascii_uppercase();
+                    happened |= [" EXISTS", " EXPUNGE", " FETCH", "VANISHED"].iter().any(|what| text.contains(what));
+                    line.clear();
+                }
+                // Nothing said for a while. What came of a line so far stays in it.
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    // Asked to end, a server that's still there answers. After the computer slept
+                    // the connection only looks alive.
+                    if ending || slept(looked) {
+                        return Err(ImapError::Disconnected);
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return Err(ImapError::Disconnected),
+            }
+            looked = (Instant::now(), SystemTime::now());
+            if !ending && (happened || stop() || began.elapsed() >= patience) {
+                ending = true;
+                self.send("DONE\r\n")?;
             }
         }
     }
