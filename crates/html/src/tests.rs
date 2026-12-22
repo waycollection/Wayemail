@@ -339,3 +339,25 @@ fn quoting_keeps_looks_and_drops_what_runs() {
     // Read again it's the same.
     assert_eq!(quotable(&quotable(html)), quotable(html));
 }
+
+#[test]
+fn a_page_grows_with_all_that_is_in_it() {
+    let html = "<div style=\"border:2px solid red;border-radius:4px;padding:3px;letter-spacing:1px\">ab</div>";
+    let small = page(html, 200.);
+    let mut big = small.clone();
+    big.scale(1.5);
+    assert_eq!((big.width, big.height), (small.width * 1.5, small.height * 1.5));
+    assert_eq!(big.items.len(), small.items.len());
+    for (big, small) in big.items.iter().zip(&small.items) {
+        assert_eq!((big.x, big.y, big.width, big.height), (small.x * 1.5, small.y * 1.5, small.width * 1.5, small.height * 1.5));
+        match (&big.shape, &small.shape) {
+            (Shape::Text { font: big, baseline: low, .. }, Shape::Text { font: small, baseline: high, .. }) => {
+                assert_eq!((big.size, big.spacing, *low), (small.size * 1.5, small.spacing * 1.5, high * 1.5));
+            }
+            (Shape::Box { border: big, radius: round, .. }, Shape::Box { border: small, radius, .. }) => {
+                assert_eq!((big[0].width, round[0]), (small[0].width * 1.5, radius[0] * 1.5));
+            }
+            _ => panic!("another shape"),
+        }
+    }
+}

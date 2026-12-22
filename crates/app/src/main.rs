@@ -11,6 +11,7 @@ mod held;
 mod html_view;
 mod icons;
 mod list;
+mod motion;
 mod once;
 mod outbox;
 mod panel;

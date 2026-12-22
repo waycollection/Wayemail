@@ -5,9 +5,10 @@ use crate::{
     format,
     held::{Health, settings_of},
     icons,
+    motion::arrive,
     settings::Layout,
     tip::tip,
-    window::{HOVER, Key, Mail, Panel, clear},
+    window::{HOVER, PICKED, Key, Mail, Panel, clear},
 };
 use std::ops::Range;
 use wayemail_store::{Column, ThreadRow};
@@ -30,6 +31,13 @@ const TALL_ROW: f32 = 76.;
 const GAP: f32 = 5.;
 const FROM: f32 = 170.;
 const DATE: f32 = 96.;
+
+/// How long mail that isn't read yet is called new, in seconds.
+const NEW_FOR: i64 = 24 * 60 * 60;
+
+fn is_new(unread: u32, date: i64, now: i64) -> bool {
+    unread > 0 && now - date < NEW_FOR
+}
 
 fn or<'a>(text: &'a str, otherwise: &'a str) -> SharedString {
     if text.trim().is_empty() { otherwise } else { text }.to_owned().into()
@@ -119,22 +127,32 @@ impl Mail {
                 .group("list-bar")
                 .flex_1()
                 .min_h_0()
-                .child(
-                    uniform_list(
+                .child(arrive(
+                    div().size_full().child(uniform_list(
                         "threads",
                         self.threads.len(),
-                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                        cx.processor(move |this, range: Range<usize>, window, cx| {
                             // To see that only the rows in view are drawn.
                             #[cfg(debug_assertions)]
                             if std::env::var_os("WAYEMAIL_COUNT").is_some() {
                                 eprintln!("rows {range:?} of {}", this.threads.len());
                             }
                             let now = jiff::Zoned::now();
+                            this.shift = this.shift.filter(|shift| !shift.is_over() && !cx.reduce_motion());
+                            let shift = this.shift;
+                            if shift.is_some() {
+                                window.request_animation_frame();
+                            }
+                            let tall = if columns { ROW } else { TALL_ROW + GAP };
                             range
                                 .filter_map(|at| {
                                     let key = *this.threads.get(at)?;
                                     let row = this.row(key)?;
-                                    Some(this.thread_row(key, &row, columns, &now, cx).into_any_element())
+                                    let row = this.thread_row(key, &row, columns, &now, cx);
+                                    Some(match shift.map(|shift| shift.of(at)) {
+                                        Some((away, shown)) => row.relative().top(px(away * tall)).opacity(shown).into_any_element(),
+                                        None => row.into_any_element(),
+                                    })
                                 })
                                 .collect::<Vec<_>>()
                         }),
@@ -143,8 +161,10 @@ impl Mail {
                     .smooth_scroll()
                     .size_full()
                     .px_1p5()
-                    .pb_1p5(),
-                )
+                    .pb_1p5()),
+                    ("place", self.place),
+                    10.,
+                ))
                 .children(empty)
                 .child(
                     div()
@@ -204,7 +224,7 @@ impl Mail {
         columns: bool,
         now: &jiff::Zoned,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> waykit::Div {
         let theme = cx.theme();
         let selected = self.selected.contains(&key);
         let id = SharedString::from(format!("{}-{}", key.0, key.1));
@@ -238,6 +258,20 @@ impl Mail {
                 .flex_none()
                 .child(svg().data(icons::IMPORTANT).size(px(14.)).text_color(if selected { theme.on_accent } else { rgb(ORANGE) }))
         });
+        let new = is_new(row.unread, row.date, now.timestamp().as_second()).then(|| {
+            // The other way around on a selected row, which is of the same color.
+            let (behind, letters) = if selected { (theme.on_accent, accent) } else { (accent, theme.on_accent) };
+            div()
+                .flex_none()
+                .px(px(5.))
+                .rounded(px(4.))
+                .bg(behind)
+                .text_color(letters)
+                .text_size(px(10.))
+                .line_height(px(15.))
+                .font_weight(FontWeight::BOLD)
+                .child("NEW")
+        });
         let due = row.deadline.filter(|due| *due > wayemail_sync::now()).map(|due| format!("By {}", format::date(due, now)));
         let date = format::date(row.date, now);
         let clip = row
@@ -263,13 +297,15 @@ impl Mail {
             .overflow_hidden()
             .rounded(px(if columns { 6. } else { 9. }))
             .rounded_smoothing(1.)
-            .when(selected, |this| this.bg(accent).text_color(theme.on_accent))
-            .when(!selected, |this| {
-                // Cards of their own, with a gap between them.
-                this.bg(if columns { clear(hover) } else { raised })
-                    .hover_style(move |style| style.bg(hover))
-                    .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
+            // Cards of their own, with a gap between them.
+            .bg(match selected {
+                true => accent,
+                false if columns => clear(hover),
+                false => raised,
             })
+            .when(selected, |this| this.text_color(theme.on_accent))
+            .when(!selected, |this| this.hover_style(move |style| style.bg(hover)))
+            .transitions(move |transitions| transitions.bg(if selected { PICKED } else { HOVER }.with_easing(ease_in_out)))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 let keys = event.modifiers();
@@ -298,6 +334,7 @@ impl Mail {
                 .children(star(14., true))
                 .child(div().flex_none().w(px(FROM)).truncate().font_weight(weight).child(from))
                 .children(mark)
+                .children(new)
                 .child(div().flex_1().min_w_0().truncate().font_weight(weight).child(subject))
                 .children(clip)
                 .child(div().flex_none().w(px(DATE)).text_right().text_size(px(12.)).text_color(secondary).child(date))
@@ -323,10 +360,34 @@ impl Mail {
                         .children(clip)
                         .child(div().flex_none().text_size(px(12.)).text_color(secondary).child(date)),
                 )
-                .child(div().h(px(22.)).truncate().font_weight(weight).child(title))
+                .child(
+                    div()
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .children(new)
+                        .child(div().flex_1().min_w_0().truncate().font_weight(weight).child(title)),
+                )
                 .child(div().h(px(22.)).truncate().text_size(px(12.)).text_color(secondary).child(about))
         };
         // The gap is the row's own, as all rows are as tall as one another.
         div().when(!columns, |this| this.pb(px(GAP))).child(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mail_is_new_for_a_day_or_until_its_read() {
+        let now = 1_000_000;
+        assert!(is_new(1, now - 60, now));
+        assert!(!is_new(0, now - 60, now));
+        assert!(is_new(2, now - NEW_FOR + 1, now));
+        assert!(!is_new(2, now - NEW_FOR, now));
+        // A sender's clock that's ahead.
+        assert!(is_new(1, now + 60, now));
     }
 }

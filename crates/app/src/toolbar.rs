@@ -3,6 +3,7 @@
 use crate::{
     held::{Health, settings_of},
     icons,
+    motion::arrive,
     thread::Verb,
     tip::tip,
     window::{HOVER, Mail, Panel, Scope, clear},
@@ -188,7 +189,8 @@ impl Mail {
                     .anchor(if right { Anchor::TopRight } else { Anchor::TopLeft })
                     .offset(point(px(0.), px(8.)))
                     .snap_to_window_with_margin(px(8.))
-                    .child(panel),
+                    // From the button it belongs to.
+                    .child(arrive(panel, "popover-in", -8.)),
             )
             .priority(2_000),
         )
@@ -215,6 +217,7 @@ impl Mail {
             // At most two thirds of the window tall, the rest scrolling.
             .max_height(self.height * 0.65 - 12.)
             .items(items)
+            .opened_at(self.panel_since.1)
             .on_dismiss(move |_, cx| {
                 this.update(cx, |this, cx| {
                     this.close_panel();

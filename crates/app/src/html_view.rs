@@ -3,7 +3,7 @@
 use crate::{
     fonts,
     pictures::Pictures,
-    tip::tip,
+    tip::link_tip,
     window::{EDGE, Mail, Opened},
 };
 use palette::IntoColor as _;
@@ -42,8 +42,8 @@ impl Body {
 
 /// A message laid out, for as long as nothing it depends on changes.
 pub struct Laid {
-    /// The width it was laid out in, whether it's dark, and which pictures there were.
-    key: (u32, bool, usize),
+    /// The width it was laid out in, how big, whether it's dark, and which pictures there were.
+    key: (u32, u32, bool, usize),
     pub page: Rc<Page>,
     /// It says nothing about its looks, so it's shown in ours.
     pub plain: bool,
@@ -124,6 +124,14 @@ struct Measuring<'a> {
     pictures: &'a Pictures,
     body: &'a Readable,
     id: u64,
+    zoom: f32,
+}
+
+impl Measuring<'_> {
+    /// A font as big as it's drawn: letters aren't as wide at every size.
+    fn drawn(&self, font: &Font) -> Font {
+        Font { size: (font.size * self.zoom).max(0.1), spacing: font.spacing * self.zoom, ..font.clone() }
+    }
 }
 
 impl Measure for Measuring<'_> {
@@ -132,27 +140,29 @@ impl Measure for Measuring<'_> {
         if text.is_empty() {
             return 0.;
         }
+        let font = &self.drawn(font);
         let mut hasher = std::hash::DefaultHasher::new();
         (&font.families, font.size.to_bits(), font.weight, font.italic, font.spacing.to_bits()).hash(&mut hasher);
         let key = (hasher.finish(), text.to_owned());
         if let Some(width) = self.fonts.widths.borrow().get(&key) {
-            return *width;
+            return *width / self.zoom;
         }
         let run = self.fonts.run(text, font, Hsla::default());
-        let width = f32::from(self.text.layout_line(text, px(font.size.max(0.1)), &[run]).width);
+        let width = f32::from(self.text.layout_line(text, px(font.size), &[run]).width);
         let mut widths = self.fonts.widths.borrow_mut();
         // Words come again and again, but not forever.
         if widths.len() > 60_000 {
             widths.clear();
         }
         widths.insert(key, width);
-        width
+        width / self.zoom
     }
 
     fn heights(&self, font: &Font) -> (f32, f32) {
-        let id = self.text.resolve_font(&self.fonts.font(font));
-        let size = px(font.size.max(0.1));
-        (f32::from(self.text.ascent(id, size)), f32::from(self.text.descent(id, size)).abs())
+        let font = self.drawn(font);
+        let id = self.text.resolve_font(&self.fonts.font(&font));
+        let size = px(font.size);
+        (f32::from(self.text.ascent(id, size)) / self.zoom, f32::from(self.text.descent(id, size)).abs() / self.zoom)
     }
 
     fn picture(&self, address: &str) -> Option<(f32, f32)> {
@@ -232,9 +242,11 @@ impl Mail {
                 self.pictures.put(address, state);
             }
         }
-        let width = self.message_width();
+        // Bigger, it has less room, as in a browser.
+        let zoom = self.settings.message_zoom;
+        let width = self.message_width() / zoom;
         let dark = message.knows_dark();
-        let key = (width as u32, dark, self.pictures.version);
+        let key = (width as u32, zoom.to_bits(), dark, self.pictures.version);
         if self.laid.get(&msgid).is_none_or(|laid| laid.key != key) {
             let fonts = self.fonts.get_or_insert_with(|| Rc::new(Fonts::new(cx))).clone();
             let measuring = Measuring {
@@ -243,6 +255,7 @@ impl Mail {
                 pictures: &self.pictures,
                 body: &body.readable,
                 id: msgid,
+                zoom,
             };
             let font = Font {
                 families: "sans-serif".into(),
@@ -267,6 +280,7 @@ impl Mail {
                     item.y += ROOM / 2.;
                 }
             }
+            page.scale(zoom);
             let plain = !dark && page.is_plain();
             self.laid.insert(msgid, Laid { key, page: Rc::new(page), plain });
         }
@@ -318,6 +332,8 @@ impl Mail {
             return div();
         };
         let id = opened.header.msgid;
+        // The message's place in the window: it's at the right in every layout.
+        let (middle, width) = (self.width - 22. - self.message_width() / 2., self.message_width());
         let shade = |color: Color| if ours && !color.is_clear() { color.darkened() } else { color };
         let items = page.items.iter().enumerate().filter_map(|(at, item)| {
             let shown = self.item(fonts, item, id, opened, ours, &shade, cx)?;
@@ -336,10 +352,11 @@ impl Mail {
                 .top(px(item.y))
                 .w(px(item.width))
                 .h(px(item.height))
-                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| this.follow(&address, &words, cx)))
-                .child(shown);
-            Some(tip(link, hint, None).into_any_element())
+                .child(shown)
+                // Over the text, which can be selected and says so with a pointer of its own.
+                .child(div().absolute().inset_0().cursor_pointer());
+            Some(link_tip(link, &hint, middle, width).into_any_element())
         });
         let background = shade(page.background);
         div()

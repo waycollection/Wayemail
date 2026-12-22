@@ -6,6 +6,7 @@ use crate::{
     fonts,
     held::{Health, Held},
     html_view::{Body, Fonts, Laid},
+    motion::Shift,
     outbox::{self, Waiting},
     pictures::Pictures,
     places,
@@ -40,6 +41,9 @@ use waykit::{
 
 /// How long hovering takes to show, as everywhere in waykit's apps.
 pub const HOVER: Duration = Duration::from_millis(64);
+
+/// And how long being picked does.
+pub const PICKED: Duration = Duration::from_millis(160);
 
 /// How often the syncs are listened to.
 const LISTEN_EVERY: Duration = Duration::from_millis(100);
@@ -194,6 +198,16 @@ pub struct Mail {
     pub panel_scroll: ScrollHandle,
     pub width: f32,
     pub height: f32,
+    /// Counts the lists gone to: each comes in once.
+    pub place: usize,
+    /// Another list was gone to, and isn't here yet.
+    arriving: bool,
+    /// Rows on their way to their places.
+    pub shift: Option<Shift>,
+    /// The panel that's open, and since when.
+    pub panel_since: (Option<Panel>, Instant),
+    /// How far the wheel turned towards another size of messages.
+    pub wheel: f32,
 }
 
 /// What's looked for.
@@ -277,6 +291,11 @@ impl Mail {
             panel_scroll: ScrollHandle::new(),
             width: 1280.,
             height: 800.,
+            place: 0,
+            arriving: true,
+            shift: None,
+            panel_since: (None, Instant::now()),
+            wheel: 0.,
         };
         if let Some(demo) = demo {
             this.settings.accounts.clear();
@@ -782,6 +801,8 @@ impl Mail {
         let query = self.search.as_ref().map(|search| Query::read(&search.typed, now(), i64::from(zone)));
         let gmail = self.search.as_ref().map(|search| search.gmail.clone()).unwrap_or_default();
         let sorting = self.settings.sorting && view == View::Inbox && sort.by == Column::Date && sort.descending;
+        // Read by now, but still where it was found: nothing jumps away from under the pointer.
+        let stay = if sorting && !self.arriving { self.top.clone() } else { HashSet::new() };
         let folder = self.folder();
         let looked = self.search.as_ref().map(|search| (search.typed.clone(), search.gmail.len()));
         let asked = (self.scope, view.clone(), sort, open, readers.len(), filter, looked);
@@ -824,6 +845,9 @@ impl Mail {
                             opened = Some(read_thread(&store, folder, thrid, &kept)?);
                         }
                     }
+                    if query.is_none() {
+                        top.extend(stay);
+                    }
                     let mut threads = merge(lists, sort);
                     // What matters most and wasn't seen yet goes first, each part still in order.
                     threads.sort_by_key(|key| !top.contains(key));
@@ -853,6 +877,12 @@ impl Mail {
     }
 
     fn show(&mut self, read: Read, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.arriving) {
+            self.place += 1;
+            self.shift = None;
+        } else {
+            self.follow_rows(&read.threads);
+        }
         self.threads = read.threads;
         self.top = read.top;
         for (held, (unread, labels, waiting)) in self.held.iter_mut().zip(read.counts) {
@@ -907,8 +937,16 @@ impl Mail {
             }
         }
         if std::mem::take(&mut self.mark_read) {
+            // Nobody picked this: a menu that's open meanwhile stays.
+            let panel = self.panel.clone();
             self.act(Verb::Read, cx);
+            self.panel = panel;
         }
+    }
+
+    /// Sees which rows came or left, for the others to move there.
+    fn follow_rows(&mut self, after: &[Key]) {
+        self.shift = Shift::between(&self.threads, after).or(self.shift);
     }
 
     /// Only the layout with columns can be sorted by them.
@@ -963,6 +1001,7 @@ impl Mail {
 
     pub fn set_filter(&mut self, filter: crate::settings::Filter, cx: &mut Context<Self>) {
         self.settings.filter = filter;
+        self.arriving = true;
         self.save_settings(cx);
         self.forget_selection();
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -991,6 +1030,7 @@ impl Mail {
             self.threads.clear();
             self.rows.clear();
             self.listed = false;
+            self.arriving = true;
             self.forget_selection();
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -1213,7 +1253,9 @@ impl Mail {
         let gone: HashSet<Key> = keys.iter().copied().collect();
         let next = thread::after(&self.threads, &|key| gone.contains(&key));
         let open = self.open_key();
-        self.threads.retain(|key| !gone.contains(key));
+        let left: Vec<Key> = self.threads.iter().copied().filter(|key| !gone.contains(key)).collect();
+        self.follow_rows(&left);
+        self.threads = left;
         if open.is_some_and(|open| gone.contains(&open)) {
             match next {
                 Some(next) => self.open(next, cx),
@@ -1336,6 +1378,15 @@ impl Mail {
         if event.is_held && !matches!(key, "j" | "k" | "up" | "down") {
             return;
         }
+        if keys.control && keys.alt {
+            match key {
+                "=" | "+" => self.zoom_messages(1, cx),
+                "-" => self.zoom_messages(-1, cx),
+                "0" => self.zoom_messages(0, cx),
+                _ => {}
+            }
+            return;
+        }
         if keys.control {
             match key {
                 "=" | "+" => self.zoom(1, window, cx),
@@ -1402,14 +1453,24 @@ impl Mail {
 
     /// The whole window one step bigger or smaller, or back to its size (`by` 0), as Wayplorer's.
     pub fn zoom(&mut self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let near = |zoom: &f32| (zoom - self.settings.zoom).abs() < 0.01;
-        let now = ZOOMS.iter().position(near).unwrap_or(3) as i32;
-        self.settings.zoom = match by {
-            0 => 1.,
-            by => ZOOMS[(now + by).clamp(0, ZOOMS.len() as i32 - 1) as usize],
-        };
+        self.settings.zoom = zoomed(self.settings.zoom, by);
         self.save_settings(cx);
         window.set_zoom(self.settings.zoom, cx);
+        cx.notify();
+    }
+
+    /// Messages one step bigger or smaller, or back to their size, and nothing else.
+    pub fn zoom_messages(&mut self, by: i32, cx: &mut Context<Self>) {
+        let new = zoomed(self.settings.message_zoom, by);
+        let grown = new / self.settings.message_zoom;
+        if (grown - 1.).abs() < 0.001 {
+            return;
+        }
+        self.settings.message_zoom = new;
+        // About what was at the top is still there.
+        let at = self.reading_scroll.offset();
+        self.reading_scroll.set_offset(point(at.x, at.y * grown));
+        self.save_settings(cx);
         cx.notify();
     }
 
@@ -1591,6 +1652,12 @@ impl Mail {
     }
 }
 
+/// The next size up or down, or the first one.
+fn zoomed(now: f32, by: i32) -> f32 {
+    let at = ZOOMS.iter().position(|zoom| (zoom - now).abs() < 0.01).unwrap_or(3) as i32;
+    if by == 0 { 1. } else { ZOOMS[(at + by).clamp(0, ZOOMS.len() as i32 - 1) as usize] }
+}
+
 /// Who a message is from, by name if there's one.
 fn sender(header: &Header) -> &str {
     if header.from_name.trim().is_empty() { &header.from_address } else { &header.from_name }
@@ -1658,6 +1725,9 @@ impl Render for Mail {
         waykit::theme_window(window, cx);
         let size = window.viewport_size();
         (self.width, self.height) = (f32::from(size.width), f32::from(size.height));
+        if self.panel != self.panel_since.0 {
+            self.panel_since = (self.panel.clone(), Instant::now());
+        }
         let theme = cx.theme();
         let root = div()
             .relative()

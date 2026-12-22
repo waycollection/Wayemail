@@ -1,6 +1,6 @@
 //! The thread that keeps one account in sync.
 
-use crate::{Event, SyncError, bodies, now, outbox, pass, pass::{attend, index}, sort};
+use crate::{Event, SyncError, asked::fetch_asked, bodies, now, outbox, pass, pass::{attend, index}, sort};
 use std::{
     path::PathBuf,
     sync::{
@@ -45,9 +45,24 @@ pub enum Command {
 }
 
 pub struct Worker {
-    pub commands: Sender<Command>,
+    commands: Sender<Command>,
+    /// Messages to get at once.
+    asked: Sender<u64>,
     pub events: Receiver<Event>,
     stop: Arc<AtomicBool>,
+}
+
+impl Worker {
+    pub fn send(&self, command: Command) {
+        match command {
+            Command::Fetch(msgid) => self.asked.send(msgid).unwrap_or_else(|_| {
+                self.commands.send(Command::Fetch(msgid)).ok();
+            }),
+            command => {
+                self.commands.send(command).ok();
+            }
+        }
+    }
 }
 
 impl Drop for Worker {
@@ -68,6 +83,19 @@ pub fn start(client: ClientFile, account: Account, database: PathBuf) -> Worker 
         stop: stop.clone(),
         told: told.clone(),
     });
+    let (ask, asked) = mpsc::channel();
+    {
+        let mut session = Session::new(client.clone(), account.clone());
+        let (database, later, teller) = (database.clone(), commands.clone(), teller.clone());
+        thread::spawn(move || {
+            // Without a store there's nothing to get, and the sync says so.
+            if let Ok(mut store) = Store::open(&database) {
+                fetch_asked(&mut || Ok(Box::new(session.connect()?)), &mut store, &asked, &later, &|event| {
+                    teller.send(event).ok();
+                });
+            }
+        });
+    }
     thread::spawn(move || {
         let mut store = match Store::open(&database) {
             Ok(store) => store,
@@ -91,7 +119,7 @@ pub fn start(client: ClientFile, account: Account, database: PathBuf) -> Worker 
         let mut session = Session::new(client, account);
         run(&mut || Ok(Box::new(session.connect()?)), &mut post, &me, &mut store, &orders, &told, &tell);
     });
-    Worker { commands, events, stop }
+    Worker { commands, asked: ask, events, stop }
 }
 
 /// A second connection, which only waits to be told that something happened.

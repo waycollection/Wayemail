@@ -71,6 +71,29 @@ pub struct Page {
 }
 
 impl Page {
+    /// Makes it bigger or smaller, with all that's in it.
+    pub fn scale(&mut self, by: f32) {
+        self.width *= by;
+        self.height *= by;
+        for item in &mut self.items {
+            for length in [&mut item.x, &mut item.y, &mut item.width, &mut item.height] {
+                *length *= by;
+            }
+            match &mut item.shape {
+                Shape::Box { border, radius, .. } => {
+                    border.iter_mut().for_each(|border| border.width *= by);
+                    radius.iter_mut().for_each(|radius| *radius *= by);
+                }
+                Shape::Text { font, baseline, .. } => {
+                    font.size *= by;
+                    font.spacing *= by;
+                    *baseline *= by;
+                }
+                Shape::Picture { radius, .. } => radius.iter_mut().for_each(|radius| *radius *= by),
+            }
+        }
+    }
+
     /// Whether it says nothing of its own about how it looks: only text, on white at most. Most of
     /// what people write to one another is.
     pub fn is_plain(&self) -> bool {

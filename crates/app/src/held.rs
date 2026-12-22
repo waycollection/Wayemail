@@ -62,7 +62,7 @@ impl Held {
 
     pub fn send(&self, command: Command) {
         if let Some(worker) = &self.worker {
-            worker.commands.send(command).ok();
+            worker.send(command);
         }
     }
 

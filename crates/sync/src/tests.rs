@@ -1,5 +1,5 @@
 use super::*;
-use crate::{outbox::{self, Post}, pass::attend, worker::{backoff, run}};
+use crate::{asked::fetch_asked, outbox::{self, Post}, pass::attend, worker::{backoff, run}};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -914,4 +914,98 @@ fn ends_when_nobody_can_ask() {
     let (commands, orders) = mpsc::channel();
     drop(commands);
     run(&mut || Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>), &mut Nobody, "me@gmail.com", &mut store, &orders, &AtomicBool::new(false), &|_| ());
+}
+
+// ---- Messages someone is waiting to read
+
+fn asked_for(ids: &[u64]) -> mpsc::Receiver<u64> {
+    let (ask, asked) = mpsc::channel();
+    ids.iter().for_each(|msgid| ask.send(*msgid).unwrap());
+    asked
+}
+
+/// While the sync is still at its headers, what's opened comes by another way.
+#[test]
+fn an_opened_message_doesnt_wait_for_the_sync() {
+    let (_folder, mut store) = store();
+    let gmail = Rc::new(RefCell::new(Gmail::with(3)));
+    sync(&mut gmail.borrow_mut(), &mut store).unwrap();
+    let ((later, orders), told) = (mpsc::channel(), RefCell::new(Vec::new()));
+    let mut connections = 0;
+    let mut connect = || {
+        connections += 1;
+        Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>)
+    };
+    fetch_asked(&mut connect, &mut store, &asked_for(&[1, 2, 3]), &later, &|event| told.borrow_mut().push(event));
+    assert!((1..=3).all(|msgid| store.body(msgid).unwrap().is_some()));
+    // The last one asked for is the one being looked at.
+    assert_eq!(gmail.borrow().bodies_asked, [3, 2, 1]);
+    assert_eq!(connections, 1);
+    assert_eq!(told.into_inner(), [Event::Changed, Event::Changed, Event::Changed]);
+    assert!(orders.try_recv().is_err());
+}
+
+/// What it can't get is left to the sync, which knows how to wait and what to say.
+#[test]
+fn what_cant_be_got_at_once_is_left_to_the_sync() {
+    let left = |orders: &mpsc::Receiver<Command>| -> Vec<u64> {
+        orders.try_iter().map(|order| if let Command::Fetch(msgid) = order { msgid } else { panic!() }).collect()
+    };
+    let (_folder, mut store) = store();
+    let gmail = Rc::new(RefCell::new(Gmail::with(2)));
+    sync(&mut gmail.borrow_mut(), &mut store).unwrap();
+    let (later, orders) = mpsc::channel();
+    fetch_asked(&mut || Err(SyncError::Offline), &mut store, &asked_for(&[1]), &later, &|_| ());
+    assert_eq!(left(&orders), [1]);
+
+    // Its number there may be another message's by now.
+    gmail.borrow_mut().uidvalidity = 2;
+    let mut connect = || Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>);
+    fetch_asked(&mut connect, &mut store, &asked_for(&[1]), &later, &|_| ());
+    assert_eq!(left(&orders), [1]);
+    assert!(gmail.borrow().bodies_asked.is_empty() && store.body(1).unwrap().is_none());
+
+    // Gone from where it was: moved, perhaps. Only the sync can tell.
+    gmail.borrow_mut().uidvalidity = 1;
+    gmail.borrow_mut().mail.remove(&2);
+    fetch_asked(&mut connect, &mut store, &asked_for(&[2]), &later, &|_| ());
+    assert_eq!(left(&orders), [2]);
+    assert!(!store.lacks_body(2).unwrap());
+}
+
+/// A connection that was dropped since is made anew, without anyone noticing.
+#[test]
+fn a_dropped_connection_is_made_again() {
+    let (_folder, mut store) = store();
+    let gmail = Rc::new(RefCell::new(Gmail::with(2)));
+    sync(&mut gmail.borrow_mut(), &mut store).unwrap();
+    let (later, orders) = mpsc::channel();
+    let mut connections = 0;
+    let mut connect = || {
+        connections += 1;
+        // Enough for one message.
+        gmail.borrow_mut().calls_left = Some(2);
+        Ok(Box::new(Shared(gmail.clone())) as Box<dyn Mailbox>)
+    };
+    fetch_asked(&mut connect, &mut store, &asked_for(&[1, 2]), &later, &|_| ());
+    assert!((1..=2).all(|msgid| store.body(msgid).unwrap().is_some()));
+    assert_eq!(connections, 2);
+    assert!(orders.try_recv().is_err());
+}
+
+/// Headers got once more, as after an update: how far that is, not how much mail there is.
+#[test]
+fn getting_headers_again_counts_from_the_start() {
+    let (mut gmail, (_folder, mut store)) = (Gmail::with(1203), store());
+    sync(&mut gmail, &mut store).unwrap();
+    let state = store.state(Folder::AllMail).unwrap().unwrap();
+    store.set_state(Folder::AllMail, &wayemail_store::SyncState { backfilled_to: Some(1204), ..state }).unwrap();
+    let done = RefCell::new(Vec::new());
+    pass(&mut gmail, &mut store, Folder::AllMail, &mut || Ok(vec![]), &|event| {
+        if let Event::Progress { done: now, .. } = event {
+            done.borrow_mut().push(now);
+        }
+    })
+    .unwrap();
+    assert_eq!(done.into_inner(), [500, 1000, 1203]);
 }

@@ -6,14 +6,15 @@ use crate::{
     fonts, format,
     html_view::addresses,
     icons,
+    motion::arrive,
     settings::Layout,
     tip::tip,
     window::{HOVER, Mail, Opened, clear},
 };
 use palette::IntoColor as _;
 use waykit::{
-    ActiveTheme as _, Context, ExternalDragPayload, FileDragPaths, FontWeight, HighlightStyle, InteractiveText, IntoElement, MotionDurationExt as _, SharedString,
-    StyledText, UnderlineStyle, Window,
+    ActiveTheme as _, Context, CursorStyle, ExternalDragPayload, FileDragPaths, FontWeight, HighlightStyle, InteractiveText, IntoElement, MotionDurationExt as _, SharedString,
+    DispatchPhase, ScrollWheelEvent, StyledText, UnderlineStyle, Window, canvas,
     components::{Button, ButtonSize, ButtonStyle, Spinner, hover_scrollbar},
     div, ease_in_out,
     prelude::*,
@@ -22,6 +23,9 @@ use waykit::{
 
 /// How much of a text is shown before asking: laying out a whole log file takes long.
 const LONG: usize = 40_000;
+
+/// How far the wheel turns for one step of zoom: a touchpad says it in many small ones.
+const NOTCH: f32 = 30.;
 
 /// Behind initials: far enough apart, and white reads on all of them.
 const COLORS: [u32; 7] = [0x7d_4b_c4, 0xa8_55_2a, 0x20_79_7a, 0x4a_5f_b0, 0xa0_3c_62, 0x3b_75_40, 0x7a_6a_25];
@@ -69,10 +73,12 @@ impl Mail {
             })
             .collect();
         let slim = self.settings.layout == Layout::SlimSidebar;
+        let open = self.open_key().unwrap_or_default();
         div()
             .relative()
             .size_full()
             .group("reading-bar")
+            .child(self.zoom_wheel(cx))
             .child(
                 div()
                     .id("reading")
@@ -82,7 +88,7 @@ impl Mail {
                     .track_scroll(&self.reading_scroll)
                     .px(px(22.))
                     .py(px(18.))
-                    .child(
+                    .child(arrive(
                         div()
                             .w_full()
                             // Lines not too long to read, where there's room to spare.
@@ -92,14 +98,25 @@ impl Mail {
                             .gap_3()
                             .child(
                                 div()
-                                    .font_family(fonts::DISPLAY)
-                                    .text_size(px(20.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_selectable(true)
-                                    .child(subject),
+                                    .flex()
+                                    .items_start()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(fonts::DISPLAY)
+                                            .text_size(px(20.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_selectable(true)
+                                            .child(subject),
+                                    )
+                                    .child(self.message_zoom("reading", cx)),
                             )
                             .children(messages),
-                    ),
+                        SharedString::from(format!("open-{}-{}", open.0, open.1)),
+                        10.,
+                    )),
             )
             .child(hover_scrollbar("reading-bar", &self.reading_scroll, cx))
     }
@@ -308,6 +325,11 @@ impl Mail {
             });
         let account = self.open_key().map_or(0, |key| key.0);
         let attachments = opened.body.as_ref().map(|body| body.readable.attachments.clone()).unwrap_or_default();
+        let body = match opened.body {
+            // It just came, or was unfolded.
+            Some(_) => arrive(body, ("body", header.msgid), 0.).into_any_element(),
+            None => body.into_any_element(),
+        };
         card.id(("message", header.msgid)).flex().flex_col().gap_3().py(px(14.)).child(head.mx_4()).children(banner).child(body).when(
             !attachments.is_empty(),
             |this| {
@@ -383,16 +405,82 @@ impl Mail {
             underline: Some(UnderlineStyle { thickness: px(1.), color: Some(accent), ..Default::default() }),
             ..Default::default()
         };
+        let any = !links.is_empty();
         let goes: Vec<String> = links.iter().map(|range| text[range.clone()].to_owned()).collect();
         let shown = StyledText::new(text.to_owned()).with_highlights(links.iter().cloned().map(|range| (range, style)));
         let this = cx.entity().downgrade();
-        div().max_w_full().text_size(px(14.)).line_height(px(21.)).text_selectable(true).child(
+        let zoom = self.settings.message_zoom;
+        let (laid, over) = (shown.layout().clone(), links.clone());
+        // Over the text, which can be selected and says so with a pointer of its own.
+        let pointer = div().absolute().inset_0().cursor_with(move |at, _| {
+            let letter = laid.index_for_position(at).ok()?;
+            over.iter().any(|link| link.contains(&letter)).then_some(CursorStyle::PointingHand)
+        });
+        div().relative().max_w_full().text_size(px(14. * zoom)).line_height(px(21. * zoom)).text_selectable(true).child(
             InteractiveText::new(("text", msgid), shown).on_click(links, move |at, _, cx| {
                 if let Some(address) = goes.get(at) {
                     this.update(cx, |this, cx| this.follow(address, "", cx)).ok();
                 }
             }),
         )
+        .when(any, |this| this.child(pointer))
+    }
+
+    /// How big messages are, and nothing else: smaller, back to their own size, bigger.
+    pub fn message_zoom(&self, place: &'static str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = |id: &'static str, sign: &'static str, text: &'static str, key: &'static str, by: i32, cx: &mut Context<Self>| {
+            tip(div().id((id, 0_usize)), text, Some(key)).child(
+                Button::new((id, 1_usize), sign).style(ButtonStyle::Plain).size(ButtonSize::Small).on_click(cx.listener(move |this, _, _, cx| this.zoom_messages(by, cx))),
+            )
+        };
+        let now = SharedString::from(format!("{:.0}%", self.settings.message_zoom * 100.));
+        let (hover, secondary) = (cx.theme().label, cx.theme().secondary_label);
+        div()
+            .id(place)
+            .flex_none()
+            .flex()
+            .items_center()
+            .child(button("message-smaller", "−", "Smaller message", "Ctrl Alt −", -1, cx))
+            .child(
+                tip(div().id("message-size"), "Message zoom. Click for its own size", Some("Ctrl Alt 0"))
+                    .w(px(42.))
+                    .text_center()
+                    .text_size(px(12.))
+                    .text_color(secondary)
+                    .cursor_pointer()
+                    .hover_style(move |style| style.text_color(hover))
+                    .on_click(cx.listener(|this, _, _, cx| this.zoom_messages(0, cx)))
+                    .child(now),
+            )
+            .child(button("message-bigger", "+", "Bigger message", "Ctrl Alt +", 1, cx))
+    }
+
+    /// Ctrl and the wheel over a message change how big it is, before the wheel scrolls it.
+    fn zoom_wheel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity().downgrade();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || !event.modifiers.control || !bounds.contains(&event.position) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let by = f32::from(event.delta.pixel_delta(px(20.)).y);
+                    this.update(cx, |this, cx| {
+                        this.wheel += by.clamp(-NOTCH, NOTCH);
+                        if this.wheel.abs() >= NOTCH {
+                            let up = this.wheel > 0.;
+                            this.wheel = 0.;
+                            this.zoom_messages(if up { 1 } else { -1 }, cx);
+                        }
+                    })
+                    .ok();
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 }
 

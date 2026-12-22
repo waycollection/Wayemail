@@ -101,7 +101,9 @@ pub fn pass(
         state.backfilled_to = Some(from);
         store.set_state(folder, &state)?;
         if folder == Folder::AllMail {
-            tell(Event::Progress { done: store.uids(folder)?.len() as u32, total: there.exists });
+            // Those before it may be here from an earlier time: they come again.
+            let done = store.uids(folder)?.into_iter().filter(|uid| *uid >= from).count();
+            tell(Event::Progress { done: done as u32, total: there.exists });
         }
         tell(Event::Changed);
         attend(mailbox, store, &urgent()?, tell)?;
@@ -279,15 +281,20 @@ pub fn index(store: &mut Store, limit: u32) -> Result<bool, SyncError> {
     Ok(missing.len() == limit as usize)
 }
 
+/// Keeps a message that came.
+pub(crate) fn keep(store: &mut Store, msgid: u64, raw: &[u8]) -> Result<(), SyncError> {
+    let read = readable(raw);
+    store.put_body(msgid, raw, &snippet(&read.text), &read.text, &names(&read))?;
+    note_deadline(store, msgid, &read.text)
+}
+
 fn fetch(mailbox: &mut dyn Mailbox, store: &mut Store, msgid: u64) -> Result<(), SyncError> {
     let Some((folder, uid)) = store.place_of(msgid)? else {
         return Ok(());
     };
     match mailbox.body(folder, uid) {
         Ok(Some(raw)) => {
-            let read = readable(&raw);
-            store.put_body(msgid, &raw, &snippet(&read.text), &read.text, &names(&read))?;
-            note_deadline(store, msgid, &read.text)?;
+            keep(store, msgid, &raw)?;
         }
         // Gone, or broken: noted, or it'd be asked for again and again.
         Ok(None) | Err(ImapError::Refused(_)) => store.no_body(msgid)?,

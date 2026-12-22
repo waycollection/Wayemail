@@ -121,6 +121,7 @@ impl Mail {
                     ),
             )
             .child(heading("Reading"))
+            .child(div().flex().items_center().justify_between().child("Message zoom").child(self.message_zoom("settings", cx)))
             .child("Pictures from the internet")
             .child(pictures)
             .child(note("Loading a picture tells its sender that you opened the message.".into()))

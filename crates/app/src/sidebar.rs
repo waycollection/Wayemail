@@ -6,7 +6,7 @@ use crate::{
     outbox::Waiting,
     settings::Layout,
     tip::tip,
-    window::{HOVER, Mail, Panel, Scope, clear},
+    window::{HOVER, PICKED, Mail, Panel, Scope, clear},
 };
 use wayemail_store::View;
 use waykit::{
@@ -326,12 +326,9 @@ impl Mail {
             .items_center()
             .rounded(px(if slim { 9. } else { 7. }))
             .rounded_smoothing(1.)
-            .when(here, |this| this.bg(active))
-            .when(!here, |this| {
-                this.bg(clear(hover))
-                    .hover_style(move |style| style.bg(hover))
-                    .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
-            })
+            .bg(if here { active } else { clear(hover) })
+            .when(!here, |this| this.hover_style(move |style| style.bg(hover)))
+            .transitions(move |transitions| transitions.bg(if here { PICKED } else { HOVER }.with_easing(ease_in_out)))
             .on_click(cx.listener(move |this, _, _, cx| this.go(scope, view.clone(), cx)))
             .child(
                 svg()

@@ -45,6 +45,7 @@ It needs a Google client file of your own for now: make a **Desktop app** OAuth 
 | `/` | Search, as in Gmail: `from:lina has:attachment` |
 | `Ctrl A` | Select all |
 | `Ctrl +` `Ctrl -` `Ctrl 0` | Zoom |
+| `Ctrl Alt +` `Ctrl Alt -` `Ctrl Alt 0`, or `Ctrl` and the wheel over it | Zoom of the message alone |
 
 - [Privacy policy](PRIVACY.md)
 

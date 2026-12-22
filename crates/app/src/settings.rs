@@ -101,6 +101,8 @@ pub struct Settings {
     pub layout: Layout,
     pub filter: Filter,
     pub zoom: f32,
+    /// Of messages alone, within the window's.
+    pub message_zoom: f32,
     pub sidebar_width: f32,
     pub list_width: f32,
     /// The list's share of the height, over the message.
@@ -129,6 +131,7 @@ impl Default for Settings {
             layout: Layout::default(),
             filter: Filter::default(),
             zoom: 1.,
+            message_zoom: 1.,
             sidebar_width: 210.,
             list_width: 340.,
             list_height: 0.42,
@@ -181,6 +184,7 @@ impl Settings {
             layout: Layout::read(&table, "layout"),
             filter: Filter::read(&table, "filter"),
             zoom: number("zoom", new.zoom, 0.5, 3.),
+            message_zoom: number("message_zoom", new.message_zoom, 0.5, 3.),
             sidebar_width: number("sidebar_width", new.sidebar_width, SIDEBAR.0, SIDEBAR.1),
             list_width: number("list_width", new.list_width, LIST.0, LIST.1),
             list_height: number("list_height", new.list_height, 0.15, 0.85),
@@ -203,6 +207,7 @@ impl Settings {
         put("layout", self.layout.key().into());
         put("filter", self.filter.key().into());
         put("zoom", number(self.zoom));
+        put("message_zoom", number(self.message_zoom));
         put("sidebar_width", number(self.sidebar_width));
         put("list_width", number(self.list_width));
         put("list_height", number(self.list_height));
@@ -326,6 +331,7 @@ mod tests {
                 accounts: vec![account("a@gmail.com", 0), account("b@gmail.com", 3)],
                 layout: *layout,
                 zoom: 1.25,
+                message_zoom: 0.67,
                 pictures: Pictures::Known,
                 picture_senders: vec!["x@example.com".into()],
                 undo_send: 30,
