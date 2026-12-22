@@ -10,7 +10,8 @@ A native Gmail client for Linux and Wayland, built with
 - New mail in a moment, with native notifications.
 - Your mail kept on your computer, readable offline and searchable at once.
 - Its own HTML email renderer, no web browser inside.
-- Sorting and summaries by a small AI model that runs on your computer, and only ever labels.
+- What matters first, learned from what you open and answer, and one-line summaries by a small AI
+  model. Both run on your computer, and only ever show things.
 
 ## Install
 

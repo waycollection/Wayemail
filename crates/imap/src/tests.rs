@@ -143,6 +143,23 @@ fn all_mail_hidden_is_said() {
     assert!(matches!(&error, ImapError::Refused(why) if why.contains("All Mail")), "{error:?}");
 }
 
+/// While another folder was open, All Mail's numbers came to mean other messages.
+#[test]
+fn nothing_is_done_to_numbers_that_changed_their_meaning() {
+    const SPAM: (&str, &str) = ("SELECT \"[Gmail]/Spam\" (CONDSTORE)", "* 0 EXISTS\r\n* OK [UIDVALIDITY 5] x\r\n* OK [UIDNEXT 1] x\r\n{tag} OK Selected.\r\n");
+    let renumbered = (SELECT.0, SELECT.1.replace("UIDVALIDITY 11", "UIDVALIDITY 12"));
+    let mut client = opened(&[SPAM, (renumbered.0, &renumbered.1)]);
+    client.open(Folder::Spam).unwrap().unwrap();
+    let error = client.apply(Folder::AllMail, &[41], &Action::Archive).unwrap_err();
+    assert_eq!(error, ImapError::Disconnected);
+}
+
+#[test]
+fn everyone_an_answer_goes_to_is_known() {
+    assert_eq!(crate::gmail::addresses("\"R, me@work\" <r@x.org>, list@y.org,\t<z@z.org>"), "r@x.org, list@y.org, z@z.org");
+    assert_eq!(crate::gmail::addresses("nobody"), "");
+}
+
 const FETCH: &str = "UID FETCH 41:42 (UID X-GM-MSGID X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES REPLY-TO LIST-UNSUBSCRIBE LIST-ID PRECEDENCE)])";
 
 #[test]

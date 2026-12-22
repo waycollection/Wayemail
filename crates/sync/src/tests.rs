@@ -10,7 +10,7 @@ use std::{
 };
 use wayemail_imap::{Changed, Mailbox, Selected};
 use wayemail_send::{Composed, Person, SendError};
-use wayemail_store::{Outgoing, Action, Folder, Header, Sort, Store, View};
+use wayemail_store::{Action, Folder, Header, Outgoing, Sort, Stands, Store, View};
 
 // ---- The text of messages
 
@@ -99,6 +99,8 @@ struct Gmail {
     spam: BTreeMap<u32, (Header, u64)>,
     trash: BTreeMap<u32, (Header, u64)>,
     drafts: BTreeMap<u32, String>,
+    /// What's in Sent, by its Message-ID.
+    sent: Vec<String>,
     uidvalidity: u32,
     uidnext: u32,
     modseq: u64,
@@ -268,6 +270,9 @@ impl Mailbox for Gmail {
 
     fn search(&mut self, folder: Folder, words: &str) -> wayemail_imap::Result<Vec<u32>> {
         self.call()?;
+        if let Some(id) = words.strip_prefix("in:sent rfc822msgid:") {
+            return Ok(if self.sent.iter().any(|sent| sent == id) { vec![1] } else { vec![] });
+        }
         Ok(self.of(folder).values().filter(|(header, _)| header.subject.contains(words)).map(|(header, _)| header.uid).collect())
     }
 
@@ -593,37 +598,88 @@ impl Post for Posted {
     }
 }
 
+fn written(store: &mut Store, due: i64, message_id: &str) -> i64 {
+    store.send(b"x", "me@x.y", &["a@x.y".into()], due, "written", message_id).unwrap()
+}
+
 #[test]
 fn messages_are_sent_once_and_when_due() {
     let (_folder, mut store) = store();
-    let later = store.send(b"later", "me@x.y", &["a@x.y".into()], now() + 100, "").unwrap();
-    let first = store.send(b"now", "me@x.y", &["a@x.y".into()], now(), "").unwrap();
+    written(&mut store, now() + 100, "later@x");
+    let first = written(&mut store, now(), "now@x");
     let mut post = Posted(vec![], Ok(()));
     let events = RefCell::new(Vec::new());
     for _ in 0..2 {
-        outbox::send(&mut post, &mut store, &|event| events.borrow_mut().push(event)).unwrap();
+        outbox::send(&mut post, &mut Gmail::with(0), &mut store, &|event| events.borrow_mut().push(event)).unwrap();
     }
     assert_eq!(post.0, [first]);
     assert_eq!(events.into_inner(), [Event::Sent]);
-    assert_eq!(store.take_outgoing(later).unwrap().as_deref(), Some(""));
+    assert_eq!(store.outbox().unwrap().len(), 1);
 }
 
 #[test]
 fn what_cant_be_sent_waits_and_is_told_of() {
     let (_folder, mut store) = store();
-    let message = store.send(b"x", "me@x.y", &["a@x.y".into()], 0, "written").unwrap();
+    let message = written(&mut store, 0, "1@x");
     let events = RefCell::new(Vec::new());
     let tell = |event| events.borrow_mut().push(event);
+    let gmail = &mut Gmail::with(0);
     // Offline: tried again soon, and nobody's bothered with it.
-    outbox::send(&mut Posted(vec![], Err(SendError::Later("busy".into()))), &mut store, &tell).unwrap();
-    assert!(events.borrow().is_empty() && store.outgoing(now()).unwrap().is_empty());
+    outbox::send(&mut Posted(vec![], Err(SendError::Later("busy".into()))), gmail, &mut store, &tell).unwrap();
+    assert_eq!((store.hand_over(now()).unwrap(), store.outbox().unwrap()[0].problem.as_str()), (None, "busy"));
     assert!(store.next_outgoing(now()).unwrap().unwrap() <= now() + 60);
-    store.delay_outgoing(message, "", 0).unwrap();
-    outbox::send(&mut Posted(vec![], Err(SendError::Never("no such user".into()))), &mut store, &tell).unwrap();
-    assert_eq!(events.into_inner(), [Event::NotSent { id: message, why: "no such user".into() }]);
+    store.send_now(message, 0).unwrap();
+    outbox::send(&mut Posted(vec![], Err(SendError::Never("no such user".into()))), gmail, &mut store, &tell).unwrap();
+    assert_eq!(events.into_inner(), [Event::Changed, Event::NotSent { id: message, why: "no such user".into() }]);
     // Not tried again by itself, and still there to be mended.
-    assert!(store.outgoing(now() + 86_400 * 365).unwrap().is_empty());
-    assert_eq!(store.take_outgoing(message).unwrap().as_deref(), Some("written"));
+    assert_eq!(store.hand_over(now() + 86_400 * 365).unwrap(), None);
+    assert_eq!(store.call_back(message, 0).unwrap().unwrap().0, "written");
+}
+
+/// Lost right after the message was handed over, or Wayemail ended there: it's never sent again by
+/// itself.
+#[test]
+fn a_message_that_may_be_sent_isnt_sent_again() {
+    let (_folder, mut store) = store();
+    let (arrived, lost) = (written(&mut store, 0, "arrived@x"), written(&mut store, 1, "lost@x"));
+    let mut gmail = Gmail::with(0);
+    gmail.sent.push("arrived@x".into());
+    let events = RefCell::new(Vec::new());
+    let tell = |event| events.borrow_mut().push(event);
+    let mut post = Posted(vec![], Err(SendError::Unclear));
+    // As if both were being sent when it ended, a while ago.
+    for _ in 0..2 {
+        store.hand_over(10).unwrap().unwrap();
+    }
+    for _ in 0..3 {
+        outbox::send(&mut post, &mut gmail, &mut store, &tell).unwrap();
+    }
+    assert!(post.0.is_empty());
+    let left = store.outbox().unwrap();
+    assert_eq!(left.iter().map(|message| (message.id, message.stands)).collect::<Vec<_>>(), [(lost, Stands::Stuck)]);
+    let events = events.into_inner();
+    assert!(matches!(&events[..], [Event::Sent, Event::NotSent { id, .. }] if *id == lost), "{events:?} {arrived}");
+    // Just now: it's looked for a while before anyone's bothered.
+    let new = written(&mut store, 0, "new@x");
+    outbox::send(&mut post, &mut gmail, &mut store, &|_| ()).unwrap();
+    outbox::send(&mut post, &mut gmail, &mut store, &|_| ()).unwrap();
+    assert_eq!(post.0, [new]);
+    assert_eq!(store.outbox().unwrap().iter().find(|message| message.id == new).unwrap().stands, Stands::HandedOver);
+}
+
+#[test]
+fn an_answer_ends_a_snooze() {
+    let (mut gmail, (_folder, mut store)) = (Gmail::with(2), store());
+    sync(&mut gmail, &mut store).unwrap();
+    let thread = store.thread_ids(&View::Inbox, Default::default()).unwrap()[0];
+    store.snooze(thread, Some(now() + 1000)).unwrap();
+    sync(&mut gmail, &mut store).unwrap();
+    assert_eq!(store.thread_ids(&View::Snoozed, Default::default()).unwrap(), [thread]);
+    gmail.arrive();
+    gmail.mail.values_mut().next_back().unwrap().0.thrid = thread;
+    sync(&mut gmail, &mut store).unwrap();
+    assert!(store.thread_ids(&View::Snoozed, Default::default()).unwrap().is_empty());
+    assert_eq!(store.thread_ids(&View::Inbox, Default::default()).unwrap()[0], thread);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! One account in the window: its mail, and the thread that keeps it in sync.
 
-use crate::{places, settings};
+use crate::{outbox::Waiting, places, settings};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -32,6 +32,8 @@ pub struct Held {
     pub health: Health,
     pub unread: HashMap<View, u32>,
     pub labels: Vec<String>,
+    /// What's written and isn't out yet.
+    pub waiting: Vec<Waiting>,
 }
 
 impl Held {
@@ -54,7 +56,7 @@ impl Held {
             worker: None,
             health: Health::Good,
             unread: HashMap::new(),
-            labels: Vec::new(),
+            labels: Vec::new(), waiting: Vec::new(),
         })
     }
 

@@ -68,6 +68,18 @@ pub fn keep_all(raw: &[u8], folder: &Path) -> Vec<PathBuf> {
     kept
 }
 
+/// Deletes files that were kept to go out with a message no account has any more. `written` is
+/// what's in drafts and the outbox. New ones may be in a message that's only being begun.
+pub fn tidy(folder: &Path, written: &[String], newer: Duration) {
+    for kept in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = kept.file_name().to_string_lossy().into_owned();
+        let new = kept.metadata().and_then(|about| about.modified()).is_ok_and(|then| then.elapsed().is_ok_and(|age| age < newer));
+        if !new && !written.iter().any(|content| content.contains(&format!("/{name}/"))) {
+            std::fs::remove_dir_all(kept.path()).ok();
+        }
+    }
+}
+
 /// What's to be done with one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Do {
@@ -175,6 +187,19 @@ impl Mail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_of_messages_that_went_out_are_deleted() {
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["a1", "b2"] {
+            write(&folder.path().join(name).join("x.pdf"), b"x").unwrap();
+        }
+        let written = [format!("{{\"file\":\"{}/a1/x.pdf\"}}", folder.path().display())];
+        tidy(folder.path(), &[], Duration::from_secs(600));
+        assert!(folder.path().join("b2").exists(), "still new");
+        tidy(folder.path(), &written, Duration::ZERO);
+        assert!(folder.path().join("a1/x.pdf").exists() && !folder.path().join("b2").exists());
+    }
 
     #[test]
     fn names_stay_in_their_folder() {

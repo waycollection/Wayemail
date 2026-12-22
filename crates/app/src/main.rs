@@ -12,6 +12,7 @@ mod html_view;
 mod icons;
 mod list;
 mod once;
+mod outbox;
 mod panel;
 mod pictures;
 mod places;

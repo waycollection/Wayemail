@@ -504,15 +504,38 @@ fn drafts_and_what_is_sent() {
     assert_eq!(store.unsynced_drafts(99).unwrap()[0].copy, Some((1, 5)));
     store.draft_synced(draft, 30, Some((1, 6))).unwrap();
     assert!(store.unsynced_drafts(99).unwrap().is_empty());
-    assert_eq!(store.remove_draft(draft).unwrap(), Some((1, 6)));
+    store.remove_draft(draft).unwrap();
+    assert_eq!(store.stale_copies().unwrap(), [(1, 6)]);
+    // Its newest copy arrived there only after it was thrown away.
+    store.draft_synced(draft, 40, Some((1, 7))).unwrap();
+    store.forget_copy((1, 6)).unwrap();
+    assert_eq!(store.stale_copies().unwrap(), [(1, 7)]);
 
-    let message = store.send(b"raw", "me@x", &["a@x".into()], 100, "written").unwrap();
-    assert!(store.outgoing(99).unwrap().is_empty());
+    let message = store.send(b"raw", "me@x", &["a@x".into()], 100, "written", "1@x").unwrap();
+    assert_eq!(store.hand_over(99).unwrap(), None);
     assert_eq!(store.next_outgoing(99).unwrap(), Some(100));
     store.delay_outgoing(message, "no", 200).unwrap();
-    assert_eq!(store.outgoing(200).unwrap()[0].problem, "no");
-    assert_eq!(store.take_outgoing(message).unwrap().as_deref(), Some("written"));
-    assert_eq!(store.take_outgoing(message).unwrap(), None);
+    assert_eq!(store.outbox().unwrap()[0].problem, "no");
+    let (content, draft) = store.call_back(message, 150).unwrap().unwrap();
+    assert_eq!((content.as_str(), store.drafts().unwrap()[0].id), ("written", draft));
+    assert!(store.outbox().unwrap().is_empty() && store.call_back(message, 150).unwrap().is_none());
+}
+
+/// Undo must not say that it worked while the message goes out.
+#[test]
+fn what_is_handed_over_isnt_called_back_or_given_again() {
+    let (_folder, mut store) = store();
+    let message = store.send(b"raw", "me@x", &["a@x".into()], 100, "written", "1@x").unwrap();
+    assert_eq!(store.hand_over(100).unwrap().unwrap().id, message);
+    assert_eq!(store.hand_over(900).unwrap(), None);
+    assert_eq!(store.call_back(message, 100).unwrap(), None);
+    store.send_now(message, 100).unwrap();
+    assert_eq!(store.outbox().unwrap()[0].stands, Stands::HandedOver);
+    // The user sees to it.
+    store.stick(message, "no").unwrap();
+    assert_eq!((store.hand_over(900).unwrap(), store.next_outgoing(0).unwrap()), (None, None));
+    store.send_now(message, 950).unwrap();
+    assert_eq!(store.hand_over(950).unwrap().unwrap().id, message);
 }
 
 #[test]

@@ -15,8 +15,10 @@ use waykit::{Image, ImageFormat};
 /// More than this isn't a picture for a message.
 const BIGGEST: u64 = 12 * 1024 * 1024;
 
-/// A side longer than this only takes memory.
+/// A side longer than this only takes memory, and so do more pixels than this, over all of a moving
+/// picture's frames.
 const LONGEST: u32 = 12_000;
+const PIXELS: u64 = 60_000_000;
 
 #[derive(Clone)]
 pub struct Picture {
@@ -71,7 +73,14 @@ pub fn read(bytes: Vec<u8>) -> Option<Picture> {
         _ => return None,
     };
     let (width, height) = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
-    let fits = width > 0 && height > 0 && width <= LONGEST && height <= LONGEST;
+    // Each frame of a GIF comes with this before it. A WebP's are named.
+    let frames = match format {
+        ImageFormat::Gif => bytes.windows(3).filter(|three| *three == [0x21, 0xf9, 0x04]).count(),
+        ImageFormat::Webp => bytes.windows(4).filter(|four| *four == b"ANMF").count(),
+        _ => 1,
+    };
+    let pixels = u64::from(width) * u64::from(height) * (frames as u64).max(1);
+    let fits = width > 0 && height > 0 && width <= LONGEST && height <= LONGEST && pixels <= PIXELS;
     fits.then(|| Picture { image: Arc::new(Image::from_bytes(format, bytes)), width: width as f32, height: height as f32 })
 }
 
@@ -205,5 +214,19 @@ mod tests {
         assert_eq!((picture.width, picture.height), (3., 2.));
         assert!(read(b"<svg onload=x>".to_vec()).is_none());
         assert!(read(vec![]).is_none());
+    }
+
+    /// A few bytes that would take gigabytes to show.
+    #[test]
+    fn pictures_that_fill_the_memory_arent_read() {
+        let gif = |side: u16, frames: usize| {
+            let side = side.to_le_bytes();
+            let head = [b"GIF89a", &side[..], &side[..], &[0, 0, 0]].concat();
+            let frame = [&[0x21, 0xf9, 0x04, 0, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0], &side[..], &side[..], &[0, 2, 2, 0x4c, 0x01, 0, 0x3b]].concat();
+            head.into_iter().chain(frame.repeat(frames)).collect::<Vec<u8>>()
+        };
+        assert!(read(gif(300, 20)).is_some());
+        assert!(read(gif(11_000, 1)).is_none());
+        assert!(read(gif(2000, 400)).is_none());
     }
 }

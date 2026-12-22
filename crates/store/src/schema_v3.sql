@@ -64,8 +64,17 @@ CREATE TABLE outbox (
     due INTEGER NOT NULL,
     -- What it was written as, to go on with if it's called back.
     content TEXT NOT NULL,
-    problem TEXT NOT NULL DEFAULT ''
+    problem TEXT NOT NULL DEFAULT '',
+    -- What it's found by in Sent, if it isn't clear whether it was sent.
+    message_id TEXT NOT NULL,
+    -- 0 waits for its time, 1 is handed over (and may be sent), 2 waits for the user.
+    state INTEGER NOT NULL DEFAULT 0,
+    -- When it was handed over last.
+    tried INTEGER NOT NULL DEFAULT 0
 );
+
+-- Copies of drafts at Gmail, to be taken away there.
+CREATE TABLE stale_copies (uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL, PRIMARY KEY (uidvalidity, uid)) WITHOUT ROWID;
 
 -- Everything's asked for once more, for what's new above. Bodies stay.
 UPDATE sync SET backfilled_to = highest_uid + 1;

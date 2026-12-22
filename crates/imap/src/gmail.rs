@@ -162,10 +162,7 @@ impl Fetched {
             header.unsubscribe = field("List-Unsubscribe").unwrap_or_default().into();
             let precedence = field("Precedence").unwrap_or_default().trim().to_ascii_lowercase();
             header.bulk = !header.unsubscribe.is_empty() || field("List-ID").is_some() || matches!(precedence.as_str(), "bulk" | "list" | "junk");
-            header.reply_to = field("Reply-To")
-                .and_then(|reply| reply.rsplit(['<', ' ', ',']).map(|part| part.trim_end_matches('>')).find(|part| part.contains('@')))
-                .unwrap_or_default()
-                .into();
+            header.reply_to = field("Reply-To").map(addresses).unwrap_or_default();
         }
         Some(header)
     }
@@ -258,15 +255,32 @@ impl<S: Read + Write> Client<S> {
 
     /// Opens a folder unless it's the one that is.
     fn go(&mut self, folder: Folder) -> Result<()> {
-        if self.opened != Some(folder) && self.open(folder)?.is_none() {
-            return Err(ImapError::Refused(format!("{folder:?} is hidden from IMAP in Gmail's settings")));
+        if self.opened == Some(folder) {
+            return Ok(());
         }
-        Ok(())
+        let known = self.validity.get(&folder).copied();
+        match self.open(folder)? {
+            None => Err(ImapError::Refused(format!("{folder:?} is hidden from IMAP in Gmail's settings"))),
+            // Its numbers mean other messages now: begun again, all of it.
+            Some(now) if known.is_some_and(|known| known != now.uidvalidity) => {
+                self.opened = None;
+                Err(ImapError::Disconnected)
+            }
+            Some(_) => Ok(()),
+        }
     }
 
     fn fetch(&mut self, command: &str) -> Result<impl Iterator<Item = Fetched> + use<S>> {
         Ok(self.command(command)?.into_iter().filter_map(|answer| Fetched::read(&answer)))
     }
+}
+
+/// The addresses among people as a header has them, with `, ` between.
+pub(crate) fn addresses(people: &str) -> String {
+    let words = people.split(['<', '>', ' ', ',', ';', '\t']);
+    // `"me@work" <me@x.org>`: a name isn't one.
+    let found: Vec<&str> = words.filter(|word| word.contains('@') && !word.contains(['"', '\'', '(', ')'])).collect();
+    found.join(", ")
 }
 
 /// Numbers as IMAP writes many: `1:3,7`.
@@ -320,6 +334,7 @@ impl<S: Read + Write> Mailbox for Client<S> {
             return Err(ImapError::Protocol("a folder opened without its numbers".into()));
         }
         self.opened = Some(folder);
+        self.validity.insert(folder, selected.uidvalidity);
         Ok(Some(selected))
     }
 

@@ -186,21 +186,27 @@ fn is_remote(address: &str) -> bool {
     start.starts_with("http://") || start.starts_with("https://")
 }
 
-/// Whether a link's text is itself an address, and of another place than the link goes to.
+/// Whether a link's text names an address, and of another place than the link goes to.
 pub fn misleads(shown: &str, address: &str) -> bool {
+    /// Ends of names that are of a place, rather than of a file, in the middle of a sentence.
+    const ENDS: [&str; 16] = ["com", "org", "net", "edu", "gov", "io", "co", "app", "dev", "info", "biz", "eu", "uk", "de", "eg", "me"];
     let host = |text: &str| -> Option<String> {
-        let text = text.trim();
         let whole = if text.contains("://") { text.to_owned() } else { format!("https://{text}") };
         let host = url::Url::parse(&whole).ok()?.host_str()?.trim_start_matches("www.").to_lowercase();
         // A word isn't an address.
-        (host.contains('.') && !text.contains(char::is_whitespace) && !text.contains('@')).then_some(host)
+        (host.contains('.') && !text.contains('@')).then_some(host)
     };
-    match (host(shown), host(address)) {
-        (Some(shown), Some(goes)) => {
-            shown != goes && !goes.ends_with(&format!(".{shown}")) && !shown.ends_with(&format!(".{goes}"))
-        }
-        _ => false,
-    }
+    let Some(goes) = host(address) else {
+        return false;
+    };
+    let words: Vec<&str> = shown.split_whitespace().map(|word| word.trim_matches(|letter: char| !letter.is_alphanumeric() && letter != '/')).collect();
+    words.iter().any(|word| {
+        let said = host(word).filter(|host| {
+            let start = word.to_ascii_lowercase();
+            words.len() == 1 || start.contains("://") || start.starts_with("www.") || host.rsplit('.').next().is_some_and(|end| ENDS.contains(&end))
+        });
+        said.is_some_and(|said| said != goes && !goes.ends_with(&format!(".{said}")) && !said.ends_with(&format!(".{goes}")))
+    })
 }
 
 impl Mail {
@@ -519,5 +525,10 @@ mod tests {
         assert!(!misleads("Sign in", "https://anything.example"));
         assert!(!misleads("v2.0 is out", "https://a.example"));
         assert!(!misleads("me@bank.example", "mailto:me@bank.example"));
+        // In a sentence.
+        assert!(misleads("Go to https://bank.example now", "https://evil.example"));
+        assert!(misleads("Sign in (bank.com)", "https://evil.example"));
+        assert!(!misleads("Go to https://bank.example now", "https://bank.example/now"));
+        assert!(!misleads("Open report.pdf", "https://files.example"));
     }
 }

@@ -6,6 +6,7 @@ use crate::{
     fonts,
     held::{Health, Held},
     html_view::{Body, Fonts, Laid},
+    outbox::{self, Waiting},
     pictures::Pictures,
     places,
     settings::{self, Layout, Notify, Settings},
@@ -106,6 +107,8 @@ pub enum Panel {
     List,
     /// Whose mail is shown, and whose could be.
     Accounts,
+    /// What isn't out yet.
+    Outbox,
     /// The right-click menu of the selection.
     Menu(Point<Pixels>),
 }
@@ -131,7 +134,7 @@ type ReadMessage = (Header, Option<Arc<Body>>, bool, bool);
 struct Read {
     threads: Vec<Key>,
     /// For each account.
-    counts: Vec<(HashMap<View, u32>, Vec<String>)>,
+    counts: Vec<(HashMap<View, u32>, Vec<String>, Vec<Waiting>)>,
     opened: Option<Vec<ReadMessage>>,
     top: HashSet<Key>,
 }
@@ -315,6 +318,7 @@ impl Mail {
                 "snooze" => self.panel = Some(Panel::Snooze),
                 "list" => self.panel = Some(Panel::List),
                 "accounts" => self.panel = Some(Panel::Accounts),
+                "outbox" => self.panel = Some(Panel::Outbox),
                 "search" => {
                     self.search = Some(Search { typed: "from:omar".into(), gmail: HashMap::new(), asked: false });
                 }
@@ -367,6 +371,11 @@ impl Mail {
         } else {
             self.stage = Stage::Mail;
             self.unreadable = why;
+            // Only if every account was read: one that wasn't may still need its files.
+            if self.unreadable.is_none() {
+                let written = self.written();
+                std::thread::spawn(move || crate::attached::tidy(&places::outgoing(), &written, Duration::from_secs(24 * 60 * 60)));
+            }
             self.sum_up();
             self.read(cx);
         }
@@ -487,6 +496,15 @@ impl Mail {
         cx.notify();
     }
 
+    /// What's in every draft, and in what's on its way out.
+    fn written(&self) -> Vec<String> {
+        let of = |held: &Held| {
+            let drafts = held.store.drafts()?.into_iter().map(|draft| draft.content);
+            Ok::<_, wayemail_store::Error>(drafts.chain(held.store.outbox()?.into_iter().map(|message| message.content)).collect::<Vec<_>>())
+        };
+        self.held.iter().flat_map(|held| of(held).unwrap_or_default()).collect()
+    }
+
     /// Logs an account out of Wayemail, and nowhere else: its token leaves the keyring, and its mail
     /// this computer. Google and every other app stay as they are.
     pub fn remove_account(&mut self, address: &str, cx: &mut Context<Self>) {
@@ -506,6 +524,7 @@ impl Mail {
         }
         let account = Account { address: address.to_owned() };
         let file = places::mail(address);
+        let written = self.written();
         let done = cx.background_executor().spawn(async move {
             let forgotten = wayemail_auth::forget(&account);
             // The sync may still be on its last command.
@@ -517,6 +536,11 @@ impl Mail {
                     std::fs::remove_file(name).ok();
                 }
             }
+            // Files and pictures of its mail as well. Others' are got again when they're wanted.
+            for kept in ["opened", "pictures"] {
+                std::fs::remove_dir_all(places::cache(kept)).ok();
+            }
+            crate::attached::tidy(&places::outgoing(), &written, Duration::from_secs(10 * 60));
             forgotten.map_err(|_| "The keyring is locked, so the sign-in is still in it")
         });
         cx.spawn(async move |_, cx| {
@@ -564,6 +588,13 @@ impl Mail {
                         }
                     }
                     Event::NotSent { id, why } => {
+                        changed = true;
+                        // Nobody would know otherwise.
+                        if cx.active_window().is_none()
+                            && let Some(bus) = &self.bus
+                        {
+                            bus.tell("A message couldn't be sent", &format!("{why}. It's in the outbox"), None);
+                        }
                         let (this, account) = (cx.entity().downgrade(), self.held[at].address.clone());
                         cx.show_toast(
                             Toast::new(format!("A message couldn't be sent: {why}"))
@@ -672,7 +703,8 @@ impl Mail {
                 if let Some((to, subject, text)) = crate::composer::mailto(address) {
                     self.write_with(to, subject, text, cx);
                 }
-                false
+                // With no account to write from, the window says what's missing.
+                self.writing_account().is_none()
             }
             Asked::About { about: None, .. } => true,
             Asked::About { about: Some(about), choice, .. } => {
@@ -766,7 +798,7 @@ impl Mail {
                     let mut top: HashSet<Key> = HashSet::new();
                     for (at, reader) in readers.iter().enumerate() {
                         let store = reader.lock().unwrap_or_else(PoisonError::into_inner);
-                        counts.push((store.unread_by_view()?, store.labels()?));
+                        counts.push((store.unread_by_view()?, store.labels()?, outbox::waiting(&store)?));
                         if shown.contains(&at) {
                             let mut list = match &query {
                                 Some(query) => store.search(query, 2000)?,
@@ -823,8 +855,8 @@ impl Mail {
     fn show(&mut self, read: Read, cx: &mut Context<Self>) {
         self.threads = read.threads;
         self.top = read.top;
-        for (held, (unread, labels)) in self.held.iter_mut().zip(read.counts) {
-            (held.unread, held.labels) = (unread, labels);
+        for (held, (unread, labels, waiting)) in self.held.iter_mut().zip(read.counts) {
+            (held.unread, held.labels, held.waiting) = (unread, labels, waiting);
         }
         self.listed = true;
         self.rows.clear();

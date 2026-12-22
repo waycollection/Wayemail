@@ -41,8 +41,6 @@ pub enum Command {
     Fetch(u64),
     /// Has Gmail search, also what isn't kept here.
     Search(String),
-    /// A draft was sent or thrown away: its copy at Gmail goes as well.
-    RemoveDraft((u32, u32)),
     Stop,
 }
 
@@ -224,7 +222,6 @@ struct Orders<'a> {
     /// Handed out last, and perhaps not got yet.
     taken: Vec<u64>,
     searches: Vec<String>,
-    drafts: Vec<(u32, u32)>,
     /// Everything's to be looked at, not only what was asked for.
     whole: bool,
 }
@@ -244,10 +241,6 @@ impl Orders<'_> {
             Command::Search(words) => {
                 // Only the last one is still looked at.
                 self.searches = vec![words];
-                Ok(())
-            }
-            Command::RemoveDraft(copy) => {
-                self.drafts.push(copy);
                 Ok(())
             }
             Command::Stop => Err(SyncError::Stopped),
@@ -288,7 +281,7 @@ pub(crate) fn run(
     told: &AtomicBool,
     tell: &dyn Fn(Event),
 ) {
-    let mut orders = Orders { commands, wanted: Vec::new(), taken: Vec::new(), searches: Vec::new(), drafts: Vec::new(), whole: false };
+    let mut orders = Orders { commands, wanted: Vec::new(), taken: Vec::new(), searches: Vec::new(), whole: false };
     let mut failures = 0;
     let mut last = None;
     loop {
@@ -347,7 +340,7 @@ fn stay(
         *last = None;
         tell(Event::UpToDate);
         errands(&mut *mailbox, store, orders, tell)?;
-        outbox::send(post, store, tell)?;
+        outbox::send(post, &mut *mailbox, store, tell)?;
         outbox::drafts(&mut *mailbox, store, tell)?;
         // Works through what's new: none of it takes long at a time.
         while sort(store, me)? {
@@ -362,7 +355,7 @@ fn stay(
         while bodies(&mut *mailbox, store, since, BODIES, tell)? {
             attend(&mut *mailbox, store, &orders.now()?, tell)?;
             errands(&mut *mailbox, store, orders, tell)?;
-            outbox::send(post, store, tell)?;
+            outbox::send(post, &mut *mailbox, store, tell)?;
             // Many bodies take long: new mail is looked for in between.
             if began.elapsed() > LOOK_UNTOLD {
                 break;
@@ -393,21 +386,14 @@ fn stay(
                 break;
             }
             attend(&mut *mailbox, store, &orders.now()?, tell)?;
-            outbox::send(post, store, tell)?;
+            outbox::send(post, &mut *mailbox, store, tell)?;
             outbox::drafts(&mut *mailbox, store, tell)?;
         }
     }
 }
 
-/// Searches at Gmail, and takes drafts' copies away there.
+/// Searches at Gmail.
 fn errands(mailbox: &mut dyn Mailbox, store: &mut Store, orders: &mut Orders<'_>, tell: &dyn Fn(Event)) -> Result<(), SyncError> {
-    while let Some(copy) = orders.drafts.last().copied() {
-        match mailbox.remove_draft(copy) {
-            Err(ImapError::Disconnected) => return Err(SyncError::Offline),
-            // Refused: it's gone already, or never was.
-            _ => orders.drafts.pop(),
-        };
-    }
     while let Some(words) = orders.searches.pop() {
         let threads = match mailbox.search(Folder::AllMail, &words) {
             Ok(mut uids) => {

@@ -323,6 +323,6 @@ impl Mail {
 
     /// Whether a message's pictures from the internet are shown without asking.
     pub fn shows_pictures(&self, opened: &crate::window::Opened) -> bool {
-        opened.pictures || self.settings.shows_pictures(&opened.header.from_address, opened.known, self.view == wayemail_store::View::Spam)
+        opened.pictures || self.settings.shows_pictures(&opened.header.from_address, opened.known, self.folder() == wayemail_store::Folder::Spam)
     }
 }

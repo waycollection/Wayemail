@@ -39,6 +39,8 @@ pub struct Client<S: Read + Write> {
     /// What the folders are called, once that was asked.
     pub(crate) names: Option<Names>,
     pub(crate) opened: Option<Folder>,
+    /// What each folder's numbers were good for when it was opened last.
+    pub(crate) validity: std::collections::HashMap<Folder, u32>,
 }
 
 /// The folders' names: they depend on the user's language.
@@ -89,6 +91,7 @@ impl<S: Read + Write> Client<S> {
             commands: 0,
             names: None,
             opened: None,
+            validity: Default::default(),
         };
         let greeting = client.answer()?;
         if !greeting.starts_with(b"* OK") {

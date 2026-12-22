@@ -64,6 +64,10 @@ pub fn pass(
         store.set_state(folder, &state)?;
         found.retain(|header| !header.seen && header.labels.iter().any(|label| label == "\\Inbox"));
         if folder == Folder::AllMail && !found.is_empty() {
+            // Someone wrote again: what's put off until later is news now.
+            for header in &found {
+                store.snooze(header.thrid, None)?;
+            }
             tell(Event::NewMail(found));
         }
         tell(Event::Changed);

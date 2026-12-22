@@ -13,7 +13,7 @@ mod sorting;
 use rusqlite::Connection;
 use std::{path::Path, time::Duration};
 
-pub use mailing::{Draft, Outgoing, Person};
+pub use mailing::{Draft, Outgoing, Person, Stands};
 pub use rusqlite::Error;
 pub use search::Query;
 pub use sorting::{Habit, Habits, Unsorted};

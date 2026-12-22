@@ -73,6 +73,16 @@ fn store(address: &str) -> std::path::PathBuf {
             store.set_summary(at.into(), Some(summary)).expect("demo mail");
             store.set_deadline(at.into(), (at == 4).then_some(now + 3 * 86_400)).expect("demo mail");
         }
+        if at == 1 {
+            let written = |subject: &str| {
+                let to = wayemail_send::Person { name: "Omar Saleh".into(), address: "someone@example.com".into() };
+                wayemail_send::Composed { to: vec![to], subject: subject.into(), ..Default::default() }.to_content()
+            };
+            let mut out = |subject: &str, due: i64| store.send(b"", "me@example.com", &[], due, &written(subject), "").expect("demo mail");
+            out("Happy new year", now + 9 * 86_400);
+            let stuck = out("Invoice 119", now);
+            store.stick(stuck, "someone@example.com: no such user").expect("demo mail");
+        }
         let (priority, reason) = match at {
             1 => (0.95, "You wrote in this conversation"),
             2 => (0.85, "You often write to them"),

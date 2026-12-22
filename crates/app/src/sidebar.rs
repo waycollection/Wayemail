@@ -3,6 +3,7 @@
 use crate::{
     held::settings_of,
     icons,
+    outbox::Waiting,
     settings::Layout,
     tip::tip,
     window::{HOVER, Mail, Panel, Scope, clear},
@@ -44,6 +45,7 @@ impl Mail {
         for (view, ..) in VIEWS {
             items.push(self.place(scope, view, 0, cx).into_any_element());
         }
+        items.extend(self.outbox_row(cx));
         let labels = self.shown_labels();
         if !labels.is_empty() {
             items.push(div().flex_none().my_1p5().mx_2().when(slim, |this| this.w(px(24.))).h(px(1.)).bg(separator).into_any_element());
@@ -258,6 +260,42 @@ impl Mail {
                 }))
             }));
         self.popover(content.into_any_element(), false, cx)
+    }
+
+    /// Leads to what isn't out yet, while there's something: marked if it can't go by itself.
+    fn outbox_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let waiting: usize = self.held.iter().map(|held| held.waiting.len()).sum();
+        if waiting == 0 {
+            return None;
+        }
+        let theme = cx.theme();
+        let slim = self.settings.layout == Layout::SlimSidebar;
+        let stuck = self.held.iter().any(|held| held.waiting.iter().any(Waiting::is_stuck));
+        let (hover, open) = (theme.control_hover, self.is_outbox_open());
+        let color = if stuck { theme.red } else { theme.accent_hover };
+        let row = div()
+            .id("outbox")
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .rounded(px(if slim { 9. } else { 7. }))
+            .rounded_smoothing(1.)
+            .bg(if open { theme.control_active } else { clear(hover) })
+            .hover_style(move |style| style.bg(hover))
+            .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(Panel::Outbox, cx)))
+            .child(svg().data(icons::OUTBOX).flex_none().size(px(if slim { 18. } else { 16. })).text_color(color));
+        let row = if slim {
+            tip(row, "Outbox", None).justify_center().size(px(36.))
+        } else {
+            row.gap_2()
+                .h(px(28.))
+                .px_2()
+                .child(div().flex_1().child("Outbox"))
+                .child(div().flex_none().text_size(px(12.)).text_color(color).child(waiting.to_string()))
+        };
+        Some(row.when(open, |this| this.child(self.outbox_panel(cx))).into_any_element())
     }
 
     /// One place to go to: a view of an account, or every inbox.

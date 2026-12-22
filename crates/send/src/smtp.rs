@@ -14,6 +14,8 @@ pub enum SendError {
     Later(String),
     /// It won't, as it is.
     Never(String),
+    /// All of it was handed over, and no answer came: it may be sent, or not.
+    Unclear,
     SignInRefused,
 }
 
@@ -21,6 +23,7 @@ impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Later(why) | Self::Never(why) => f.write_str(why),
+            Self::Unclear => f.write_str("The connection was lost while it was being sent"),
             Self::SignInRefused => f.write_str("Gmail didn't take the sign-in"),
         }
     }
@@ -93,9 +96,10 @@ impl<S: Read + Write> Smtp<S> {
             return Err(problem(code, text));
         }
         let stream = self.stream.get_mut();
-        stream.write_all(&stuffed(raw)).map_err(lost)?;
-        stream.flush().map_err(lost)?;
-        let (code, text) = self.answer()?;
+        // From here on, failing says nothing about whether Gmail has it.
+        stream.write_all(&stuffed(raw)).map_err(|_| SendError::Unclear)?;
+        stream.flush().map_err(|_| SendError::Unclear)?;
+        let (code, text) = self.answer().map_err(|_| SendError::Unclear)?;
         if (200..300).contains(&code) { Ok(()) } else { Err(problem(code, text)) }
     }
 

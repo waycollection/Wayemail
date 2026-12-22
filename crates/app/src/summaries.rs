@@ -202,9 +202,13 @@ fn get(part: &Part, folder: &Path, stop: &AtomicBool, tell: &dyn Fn(u64)) -> Res
     std::fs::create_dir_all(folder).map_err(|error| wrong(&error))?;
     let piece = folder.join(format!("{}.part", part.name));
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&piece).map_err(|error| wrong(&error))?;
+    // One that was just switched off may still be at it, for as long as its last read takes.
+    if file.try_lock().is_err() {
+        return Err("The last download is still ending. Try again in a moment".into());
+    }
     let mut done = file.metadata().map_err(|error| wrong(&error))?.len();
     if done < part.size {
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(20))).build().into();
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(20))).timeout_recv_response(Some(Duration::from_secs(30))).timeout_recv_body(Some(Duration::from_secs(60 * 60))).build().into();
         let mut reply = agent.get(part.address).header("Range", format!("bytes={done}-")).call().map_err(|error| wrong(&error))?;
         if reply.status().as_u16() != 206 && done > 0 {
             // It gives all of it again.

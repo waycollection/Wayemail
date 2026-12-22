@@ -159,27 +159,27 @@ fn plain(text: &str) -> String {
 }
 
 impl Bus {
-    /// Tells of a message, or without `about`, of many.
+    /// Tells of a message, or without `about`, of many. In a thread of its own, as whoever shows
+    /// notifications may take its time.
     pub fn tell(&self, title: &str, body: &str, about: Option<About>) {
-        let actions: &[&str] = match about {
-            Some(_) => &["default", "Open", "archive", "Archive", "read", "Mark as read", "reply", "Reply"],
-            None => &["default", "Open"],
-        };
-        let hints: HashMap<&str, Value<'_>> = HashMap::from([
-            ("desktop-entry", Value::from("wayemail")),
-            ("category", Value::from("email.arrived")),
-            ("sound-name", Value::from("message-new-email")),
-        ]);
-        let reply = self.connection.call_method(
-            Some(NOTES.0),
-            NOTES.1,
-            Some(NOTES.0),
-            "Notify",
-            &("Wayemail", 0_u32, "wayemail", title, plain(body), actions, hints, -1_i32),
-        );
-        if let Ok(id) = reply.and_then(|reply| reply.body().deserialize::<u32>()) {
-            self.notes.lock().unwrap_or_else(PoisonError::into_inner).insert(id, Note { about, token: String::new() });
-        }
+        let (connection, notes) = (self.connection.clone(), self.notes.clone());
+        let (title, body) = (title.to_owned(), plain(body));
+        std::thread::spawn(move || {
+            let actions: &[&str] = match about {
+                Some(_) => &["default", "Open", "archive", "Archive", "read", "Mark as read", "reply", "Reply"],
+                None => &["default", "Open"],
+            };
+            let hints: HashMap<&str, Value<'_>> = HashMap::from([
+                ("desktop-entry", Value::from("wayemail")),
+                ("category", Value::from("email.arrived")),
+                ("sound-name", Value::from("message-new-email")),
+            ]);
+            let what = ("Wayemail", 0_u32, "wayemail", title, body, actions, hints, -1_i32);
+            let reply = connection.call_method(Some(NOTES.0), NOTES.1, Some(NOTES.0), "Notify", &what);
+            if let Ok(id) = reply.and_then(|reply| reply.body().deserialize::<u32>()) {
+                notes.lock().unwrap_or_else(PoisonError::into_inner).insert(id, Note { about, token: String::new() });
+            }
+        });
     }
 
     /// Takes away the notifications of messages that were seen to otherwise.
@@ -188,9 +188,15 @@ impl Bus {
             let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
             notes.iter().filter(|(_, note)| note.about.as_ref().is_some_and(&seen)).map(|(id, _)| *id).collect()
         };
-        for id in gone {
-            self.connection.call_method(Some(NOTES.0), NOTES.1, Some(NOTES.0), "CloseNotification", &(id,)).ok();
+        if gone.is_empty() {
+            return;
         }
+        let connection = self.connection.clone();
+        std::thread::spawn(move || {
+            for id in gone {
+                connection.call_method(Some(NOTES.0), NOTES.1, Some(NOTES.0), "CloseNotification", &(id,)).ok();
+            }
+        });
     }
 }
 

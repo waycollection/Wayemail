@@ -96,3 +96,8 @@ outline!(SEARCH, r#"<circle cx="11" cy="11" r="6.500"/><path d="m16 16 4 4"/>"#)
 outline!(PLUS, r#"<path d="M12 5.500v13M5.500 12h13"/>"#);
 outline!(LEAVE, r#"<path d="M10 4.500H7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h3M15 8l4 4-4 4M19 12h-9"/>"#);
 outline!(SAVE, r#"<path d="M12 4.500v10M8 11l4 4 4-4M5 19.500h14"/>"#);
+
+outline!(
+    OUTBOX,
+    r#"<path d="M4 13.5V17a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3.5"/><path d="M12 15V4.5"/><path d="m8 8.5 4-4 4 4"/>"#
+);

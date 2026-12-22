@@ -175,3 +175,21 @@ fn subjects_of_answers() {
     assert_eq!(reply_subject("Re: Plan", "Fwd:"), "Fwd: Re: Plan");
     assert_eq!(reply_subject("é", "Re:"), "Re: é");
 }
+
+/// Before the message is handed over it surely isn't sent, and after, nobody knows.
+#[test]
+fn a_connection_lost_at_the_end_leaves_it_unclear() {
+    let end = |answer| {
+        let steps = [
+            ("MAIL FROM:<me@gmail.com>", "250 OK\r\n"),
+            ("RCPT TO:<a@example.com>", "250 OK\r\n"),
+            ("DATA", "354 Go ahead\r\n"),
+            ("x", answer),
+        ];
+        Smtp::new(script(&steps)).unwrap().send("me@gmail.com", &to(&["a@example.com"]), b"x")
+    };
+    assert_eq!(end("250 OK\r\n"), Ok(()));
+    assert_eq!(end(""), Err(SendError::Unclear));
+    assert_eq!(end("25"), Err(SendError::Unclear));
+    assert!(matches!(end("451 Not now\r\n"), Err(SendError::Later(_))));
+}

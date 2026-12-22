@@ -59,6 +59,8 @@ pub struct Composer {
     /// The quote is shown.
     quoted: bool,
     draft: Option<(String, i64)>,
+    /// With what it said to begin with.
+    original: Option<(Original, String)>,
     keeping: Option<Task<()>>,
     /// Who may be meant by what's typed, and in which line. The one that Enter takes.
     people: Vec<Person>,
@@ -103,13 +105,19 @@ fn speaks_of_files(text: &str) -> bool {
     ["attached", "attachment", "i've enclosed", "مرفق"].iter().any(|word| text.contains(word))
 }
 
-/// Opens a window to write `composed` in, from the account `from`.
-pub fn open(mail: WeakEntity<Mail>, from: String, composed: Composed, draft: Option<(String, i64)>, cx: &mut App) {
-    // It asks the main window for things, which mustn't be in the middle of something then.
-    cx.defer(move |cx| open_now(mail, from, composed, draft, cx));
+/// A draft made elsewhere, that what's written here is put in place of once there's a change.
+pub struct Original {
+    pub account: String,
+    pub msgid: u64,
 }
 
-fn open_now(mail: WeakEntity<Mail>, from: String, composed: Composed, draft: Option<(String, i64)>, cx: &mut App) {
+/// Opens a window to write `composed` in, from the account `from`.
+pub fn open(mail: WeakEntity<Mail>, from: String, composed: Composed, draft: Option<(String, i64)>, original: Option<Original>, cx: &mut App) {
+    // It asks the main window for things, which mustn't be in the middle of something then.
+    cx.defer(move |cx| open_now(mail, from, composed, draft, original, cx));
+}
+
+fn open_now(mail: WeakEntity<Mail>, from: String, composed: Composed, draft: Option<(String, i64)>, original: Option<Original>, cx: &mut App) {
     use waykit::{Bounds, WindowBounds, WindowOptions, size};
     let bounds = Bounds::centered(None, size(px(720.), px(620.)), cx);
     let options = WindowOptions {
@@ -123,7 +131,11 @@ fn open_now(mail: WeakEntity<Mail>, from: String, composed: Composed, draft: Opt
         if (zoom - 1.).abs() > 0.001 {
             window.set_zoom(zoom, cx);
         }
-        cx.new(|cx| Composer::new(mail, from, composed, draft, window, cx))
+        cx.new(|cx| {
+            let mut composer = Composer::new(mail, from, composed, draft, window, cx);
+            composer.original = original.map(|original| (original, composer.composed(cx).0.to_content()));
+            composer
+        })
     });
     if let Err(error) = opened {
         cx.show_toast(Toast::new(format!("The window couldn't be opened: {error}")).kind(ToastKind::Error));
@@ -201,6 +213,7 @@ impl Composer {
             open: None,
             problem: None,
             over: false,
+            original: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             height: 620.,
@@ -292,17 +305,33 @@ impl Composer {
         if self.over || (composed.is_empty() && self.draft.is_none()) {
             return;
         }
+        // Only looked at: the one at Gmail may have looks this one can't.
+        if self.draft.is_none() && self.original.as_ref().is_some_and(|(_, before)| *before == composed.to_content()) {
+            return;
+        }
         // From another account now: that one's draft it is.
         let from = self.from.clone();
         let moved = self.draft.take_if(|(account, _)| *account != from);
         let before = self.draft.as_ref().map(|(_, id)| *id);
+        let original = self.original.as_ref().map(|(original, _)| (original.account.clone(), original.msgid));
         let kept = self.mail.update(cx, |mail, cx| {
-            if let Some((account, id)) = moved {
-                mail.remove_draft(&account, id);
+            let kept = mail.put_draft(&from, before, &composed.to_content(), cx);
+            // Only once this one is safe.
+            if kept.is_some() {
+                if let Some((account, id)) = &moved {
+                    mail.remove_draft(account, *id);
+                }
+                if let Some((account, msgid)) = original {
+                    mail.replace_original(&account, msgid);
+                }
             }
-            mail.put_draft(&from, before, &composed.to_content(), cx)
+            kept
         });
+        if !matches!(kept, Ok(Some(_))) {
+            self.draft = self.draft.take().or(moved);
+        }
         if let Ok(Some(id)) = kept {
+            self.original = None;
             self.draft = Some((from, id));
         }
     }
@@ -368,6 +397,7 @@ impl Composer {
         let sent = self.mail.update(cx, |mail, cx| mail.send_message(&from, &composed, &raw, when, draft, cx));
         match sent {
             Ok(Ok(())) => {
+                self.give_up_original(cx);
                 self.over = true;
                 self.keeping = None;
                 window.remove_window();
@@ -377,7 +407,15 @@ impl Composer {
         }
     }
 
+    /// The draft this one began as is sent, or thrown away.
+    fn give_up_original(&mut self, cx: &mut Context<Self>) {
+        if let Some((original, _)) = self.original.take() {
+            self.mail.update(cx, |mail, _| mail.replace_original(&original.account, original.msgid)).ok();
+        }
+    }
+
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.give_up_original(cx);
         self.over = true;
         self.keeping = None;
         if let Some((account, id)) = self.draft.take() {
@@ -891,10 +929,17 @@ impl Mail {
     }
 
     pub fn remove_draft(&mut self, account: &str, draft: i64) {
-        if let Some(held) = self.held_at(account)
-            && let Ok(Some(copy)) = held.store.remove_draft(draft)
-        {
-            held.send(Command::RemoveDraft(copy));
+        if let Some(held) = self.held_at(account) {
+            held.store.remove_draft(draft).ok();
+            held.send(Command::Nudge);
+        }
+    }
+
+    /// Puts the draft at Gmail that something was written in place of in the trash.
+    pub fn replace_original(&mut self, account: &str, msgid: u64) {
+        if let Some(held) = self.held_at(account) {
+            held.store.act(&[(msgid, wayemail_store::Action::Delete)], 0).ok();
+            held.send(Command::SyncNow);
         }
     }
 
@@ -912,7 +957,7 @@ impl Mail {
         let held = self.held_at(account).ok_or("That account isn't here any more")?;
         let id = held
             .store
-            .send(raw, account, &composed.everyone(), due, &composed.to_content())
+            .send(raw, account, &composed.everyone(), due, &composed.to_content(), &composed.message_id)
             .map_err(|error| format!("It couldn't be kept to be sent: {error}"))?;
         // Those answered matter to the user.
         if !composed.answers.is_empty() {
@@ -944,11 +989,14 @@ impl Mail {
 
     /// Takes a message back before it's gone, and goes on writing it.
     pub fn call_back(&mut self, account: &str, id: i64, cx: &mut Context<Self>) {
-        let content = self.held_at(account).and_then(|held| held.store.take_outgoing(id).ok().flatten());
-        match content.and_then(|content| Composed::from_content(&content)) {
-            Some(composed) => open(cx.entity().downgrade(), account.to_owned(), composed, None, cx),
-            None => cx.show_toast(Toast::new("It's sent already").kind(ToastKind::Info)),
+        let back = self.held_at(account).and_then(|held| held.store.call_back(id, now()).ok().flatten());
+        match back.and_then(|(content, draft)| Some((Composed::from_content(&content)?, draft))) {
+            Some((composed, draft)) => {
+                open(cx.entity().downgrade(), account.to_owned(), composed, Some((account.to_owned(), draft)), None, cx);
+            }
+            None => cx.show_toast(Toast::new("Too late: it's on its way already").kind(ToastKind::Info)),
         }
+        self.read(cx);
     }
 
     /// The account new messages are from: whose mail is looked at.
@@ -978,7 +1026,7 @@ impl Mail {
             return;
         };
         let composed = Composed { to, subject, text: text + &self.signature(&account), message_id: Composed::new_id(&account), ..Default::default() };
-        open(cx.entity().downgrade(), account, composed, None, cx);
+        open(cx.entity().downgrade(), account, composed, None, None, cx);
     }
 
     /// Goes on with a draft: as it's kept here, or as Gmail has it.
@@ -994,7 +1042,7 @@ impl Mail {
             (!message_id.is_empty() && composed.message_id == message_id).then_some((draft.id, composed))
         });
         if let Some((id, composed)) = kept {
-            return open(cx.entity().downgrade(), address.clone(), composed, Some((address, id)), cx);
+            return open(cx.entity().downgrade(), address.clone(), composed, Some((address, id)), None, cx);
         }
         let Some(mut composed) = held.store.body(msgid).ok().flatten().and_then(|raw| Composed::read(&raw)) else {
             return cx.show_toast(Toast::new("The draft isn't here yet").kind(ToastKind::Info));
@@ -1002,14 +1050,8 @@ impl Mail {
         if composed.message_id.is_empty() {
             composed.message_id = Composed::new_id(&address);
         }
-        // Kept here from now on, in place of the one at Gmail.
-        let content = composed.to_content();
-        let id = held.store.put_draft(None, &content, now()).ok();
-        held.store.act(&[(msgid, wayemail_store::Action::Delete)], 0).ok();
-        held.send(Command::SyncNow);
-        self.forget_selection();
-        self.read(cx);
-        open(cx.entity().downgrade(), address.clone(), composed, id.map(|id| (address, id)), cx);
+        let original = Original { account: address.clone(), msgid };
+        open(cx.entity().downgrade(), address, composed, None, Some(original), cx);
     }
 
     /// Answers a message, or forwards it.
@@ -1052,8 +1094,10 @@ impl Mail {
             } else if header.reply_to.is_empty() {
                 to_them.push(sender.clone());
             } else {
-                let name = if header.reply_to.eq_ignore_ascii_case(&sender.address) { sender.name.clone() } else { String::new() };
-                to_them.push(Person { name, address: header.reply_to.clone() });
+                to_them.extend(header.reply_to.split(", ").map(|address| {
+                    let name = if address.eq_ignore_ascii_case(&sender.address) { sender.name.clone() } else { String::new() };
+                    Person { name, address: address.to_owned() }
+                }));
             }
             if how == Answer::All {
                 let known: Vec<String> = to_them.iter().map(|person| person.address.to_lowercase()).collect();
@@ -1096,7 +1140,7 @@ impl Mail {
             composed.answers = header.message_id.clone();
             composed.references = header.refs.clone();
         }
-        open(cx.entity().downgrade(), me, composed, None, cx);
+        open(cx.entity().downgrade(), me, composed, None, None, cx);
     }
 }
 
