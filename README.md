@@ -3,7 +3,7 @@
 # Wayemail
 
 A native Gmail client for Linux and Wayland, built with
-[waykit](https://github.com/111citex/waykit), in Rust.
+[waykit](https://github.com/waycollection/waykit), in Rust.
 
 - Sign in with Google in your browser: Wayemail never sees your password.
 - Several accounts, with one inbox for all of them.
@@ -21,10 +21,10 @@ On Arch Linux, with [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD):
 cd packaging/arch && makepkg -si
 ```
 
-Or build it beside [waykit](https://github.com/111citex/waykit):
+Or build it beside [waykit](https://github.com/waycollection/waykit):
 
 ```sh
-git clone https://github.com/111citex/waykit
+git clone https://github.com/waycollection/waykit
 git clone https://github.com/waycollection/Wayemail
 cd Wayemail && cargo build --release
 ```
