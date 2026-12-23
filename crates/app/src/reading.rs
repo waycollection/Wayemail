@@ -212,11 +212,12 @@ impl Mail {
                 .child(quiet("Getting this message")),
             Some(_) if let Some((page, plain, waits)) = laid => {
                 blocked = waits;
-                let ours = plain || self.settings.darken;
+                let dark = cx.theme().is_dark;
+                let ours = plain || dark && self.settings.darken;
                 let wide = page.width > self.message_width() + 1.;
                 let page = self.page(&page, opened, ours, cx);
                 // As it was made: on a light page, unless it's made for dark ones or says nothing.
-                let light = !ours && !opened.body.as_ref().is_some_and(|body| body.message.as_ref().is_some_and(|message| message.knows_dark()));
+                let light = !ours && !(dark && opened.body.as_ref().is_some_and(|body| body.message.as_ref().is_some_and(|message| message.knows_dark())));
                 let page = div()
                     .id(("page", header.msgid))
                     .w_full()
@@ -357,7 +358,7 @@ impl Mail {
                         .rounded(px(10.))
                         .rounded_smoothing(1.)
                         .bg(theme.control)
-                        .child(svg().data(icons::CLIP).flex_none().size(px(18.)).text_color(theme.accent_hover))
+                        .child(svg().data(icons::CLIP).flex_none().size(px(18.)).text_color(theme.readable(theme.accent_hover)))
                         .child(
                             div()
                                 .min_w_0()
@@ -398,7 +399,8 @@ impl Mail {
 
     /// A message that's only text, the addresses in it as links.
     fn plain_text(&self, msgid: u64, text: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let accent: waykit::Hsla = cx.theme().accent_hover.into_color();
+        let theme = cx.theme();
+        let accent: waykit::Hsla = theme.readable(theme.accent_hover).into_color();
         let links = addresses(text);
         let style = HighlightStyle {
             color: Some(accent),

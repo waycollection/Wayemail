@@ -206,6 +206,7 @@ impl Mail {
             return card;
         };
         let label = |text: &'static str| div().text_size(px(12.)).text_color(secondary).child(text);
+        let ring = theme.label;
         let colors = COLORS.iter().enumerate().map(|(color, shown)| {
             let this = this.clone();
             let picked = account.color == color;
@@ -215,7 +216,7 @@ impl Mail {
                 .rounded_full()
                 .cursor_pointer()
                 .bg(rgb(*shown))
-                .when(picked, |this| this.border_2().border_color(rgb(0xff_ff_ff)))
+                .when(picked, |this| this.border_2().border_color(ring))
                 .on_click(move |_, _, cx| Self::set(&this, cx, |mail| mail.settings.accounts[at].color = color))
         });
         let names = Notify::ALL.iter().map(|choice| choice.name());

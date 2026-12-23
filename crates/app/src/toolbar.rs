@@ -231,7 +231,7 @@ impl Mail {
     /// a new one.
     fn labels_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let (hover, accent, secondary) = (theme.control_hover, theme.accent_hover, theme.secondary_label);
+        let (hover, accent, secondary) = (theme.control_hover, theme.readable(theme.accent_hover), theme.secondary_label);
         let keys: Vec<_> = self.selected.iter().copied().take(50).collect();
         let mut on: Vec<Vec<String>> = Vec::new();
         for (account, thrid) in &keys {

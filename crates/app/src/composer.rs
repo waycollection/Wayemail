@@ -644,7 +644,7 @@ impl Composer {
                 .rounded(px(9.))
                 .rounded_smoothing(1.)
                 .bg(theme.control)
-                .child(svg().data(icons::CLIP).flex_none().size(px(15.)).text_color(theme.accent_hover))
+                .child(svg().data(icons::CLIP).flex_none().size(px(15.)).text_color(theme.readable(theme.accent_hover)))
                 .child(div().min_w_0().truncate().child(attached.name()))
                 .child(div().flex_none().text_size(px(12.)).text_color(secondary).child(about))
                 .child(

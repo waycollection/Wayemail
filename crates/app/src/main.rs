@@ -88,8 +88,8 @@ fn main() {
     std::thread::spawn(pictures::tidy);
 
     application().with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
-        // The same theme and fonts as Wayplorer.
-        Theme::black().apply(cx);
+        // The same theme and fonts as Wayplorer. Black, unless the user chose another for all apps.
+        Theme::follow_settings(Theme::black(), cx);
         cx.text_system().set_default_family(Some(fonts::TEXT.into()));
         let mail = cx.new(|cx| window::Mail::new(demo, cx));
         mail.update(cx, |mail, _| mail.bus = bus);

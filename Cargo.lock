@@ -7219,6 +7219,9 @@ dependencies = [
  "gpui_ce_elements",
  "gpui_ce_platform",
  "palette",
+ "rustix 1.1.7",
+ "smol",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

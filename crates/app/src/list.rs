@@ -236,7 +236,7 @@ impl Mail {
                 .size(px(7.))
                 .rounded_full()
                 .bg(rgb(account.map_or(0, |account| account.rgb())))
-                .when(selected, |this| this.border_1().border_color(rgb(0xff_ff_ff)))
+                .when(selected, |this| this.border_1().border_color(theme.on_accent))
         });
         let (accent, hover) = (theme.accent, theme.control_hover);
         let secondary = if selected { theme.on_accent } else { theme.secondary_label };
@@ -256,7 +256,7 @@ impl Mail {
             let why = if row.reason.is_empty() { "It looks important".to_owned() } else { format!("Important: {}", row.reason) };
             tip(div().id(SharedString::from(format!("top-{id}"))), why, None)
                 .flex_none()
-                .child(svg().data(icons::IMPORTANT).size(px(14.)).text_color(if selected { theme.on_accent } else { rgb(ORANGE) }))
+                .child(svg().data(icons::IMPORTANT).size(px(14.)).text_color(if selected { theme.on_accent } else { theme.readable(rgb(ORANGE)) }))
         });
         let new = is_new(row.unread, row.date, now.timestamp().as_second()).then(|| {
             // The other way around on a selected row, which is of the same color.
@@ -278,7 +278,7 @@ impl Mail {
             .has_attachment
             .then(|| svg().data(icons::CLIP).flex_none().size(px(13.)).text_color(secondary));
         let star = |size: f32, always: bool| {
-            let color = if row.starred { rgb(YELLOW) } else { theme.tertiary_label };
+            let color = if row.starred { theme.readable(rgb(YELLOW)) } else { theme.tertiary_label };
             (row.starred || always).then(|| {
                 tip(div().id(SharedString::from(format!("star-{id}"))), if row.starred { "Remove star" } else { "Star" }, None)
                     .flex_none()
@@ -355,7 +355,7 @@ impl Mail {
                         .children(whose)
                         .children(mark)
                         .child(div().flex_1().min_w_0().truncate().font_weight(weight).child(from))
-                        .children(due.map(|due| div().flex_none().text_size(px(11.)).text_color(if selected { theme.on_accent } else { rgb(ORANGE) }).child(due)))
+                        .children(due.map(|due| div().flex_none().text_size(px(11.)).text_color(if selected { theme.on_accent } else { theme.readable(rgb(ORANGE)) }).child(due)))
                         .children(star(13., false))
                         .children(clip)
                         .child(div().flex_none().text_size(px(12.)).text_color(secondary).child(date)),

@@ -183,7 +183,7 @@ impl Mail {
 
     fn accounts_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let (hover, accent, secondary, separator) = (theme.control_hover, theme.accent_hover, theme.secondary_label, theme.separator);
+        let (hover, accent, secondary, separator) = (theme.control_hover, theme.readable(theme.accent_hover), theme.secondary_label, theme.separator);
         let row = |id: SharedString| {
             div()
                 .id(id)
@@ -272,7 +272,7 @@ impl Mail {
         let slim = self.settings.layout == Layout::SlimSidebar;
         let stuck = self.held.iter().any(|held| held.waiting.iter().any(Waiting::is_stuck));
         let (hover, open) = (theme.control_hover, self.is_outbox_open());
-        let color = if stuck { theme.red } else { theme.accent_hover };
+        let color = if stuck { theme.red } else { theme.readable(theme.accent_hover) };
         let row = div()
             .id("outbox")
             .relative()
@@ -303,7 +303,7 @@ impl Mail {
         let theme = cx.theme();
         let slim = self.settings.layout == Layout::SlimSidebar;
         let (active, hover, accent, label, secondary) =
-            (theme.control_active, theme.control_hover, theme.accent_hover, theme.label, theme.secondary_label);
+            (theme.control_active, theme.control_hover, theme.readable(theme.accent_hover), theme.label, theme.secondary_label);
         let here = self.scope == scope && self.view == view && self.search.is_none();
         let icon = VIEWS.iter().find(|(known, ..)| *known == view).map_or(icons::LABEL, |(.., icon)| *icon);
         let full = name(&view);

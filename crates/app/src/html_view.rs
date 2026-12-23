@@ -245,7 +245,7 @@ impl Mail {
         // Bigger, it has less room, as in a browser.
         let zoom = self.settings.message_zoom;
         let width = self.message_width() / zoom;
-        let dark = message.knows_dark();
+        let dark = cx.theme().is_dark && message.knows_dark();
         let key = (width as u32, zoom.to_bits(), dark, self.pictures.version);
         if self.laid.get(&msgid).is_none_or(|laid| laid.key != key) {
             let fonts = self.fonts.get_or_insert_with(|| Rc::new(Fonts::new(cx))).clone();
@@ -334,7 +334,8 @@ impl Mail {
         let id = opened.header.msgid;
         // The message's place in the window: it's at the right in every layout.
         let (middle, width) = (self.width - 22. - self.message_width() / 2., self.message_width());
-        let shade = |color: Color| if ours && !color.is_clear() { color.darkened() } else { color };
+        let darken = ours && cx.theme().is_dark;
+        let shade = |color: Color| if darken && !color.is_clear() { color.darkened() } else { color };
         let items = page.items.iter().enumerate().filter_map(|(at, item)| {
             let shown = self.item(fonts, item, id, opened, ours, &shade, cx)?;
             let Some(address) = item.link.and_then(|link| page.links.get(link as usize)) else {
